@@ -314,11 +314,25 @@ fn one(
     // ------------------------------------------------------------- the agent
     let ctx = Ctx { model, run_name, run_dir, o, server: server.clone(), started: now() };
     let log_path = run_dir.join("agent.log");
-    let (log_out, log_err) = match File::create(&log_path).and_then(|f| f.try_clone().map(|c| (f, c))) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("run: cannot create {}: {e}", log_path.display());
-            return Err(2);
+    let steps_path = run_dir.join(".bench").join("steps.jsonl");
+    // opencode speaks JSONL: keep that as the source of truth and render a
+    // human log from it. Other backends write their output as it is.
+    let structured = o.backend == Backend::Opencode;
+    let (log_out, log_err) = if structured {
+        match (File::create(&steps_path), File::create(&log_path)) {
+            (Ok(out), Ok(err)) => (out, err),
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("run: cannot create the agent log: {e}");
+                return Err(2);
+            }
+        }
+    } else {
+        match File::create(&log_path).and_then(|f| f.try_clone().map(|c| (f, c))) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("run: cannot create {}: {e}", log_path.display());
+                return Err(2);
+            }
         }
     };
     let pid_file = run_dir.join(".bench").join("agent.pid");
@@ -348,8 +362,18 @@ fn one(
             return Err(2);
         }
     };
-    let mut tail = File::open(&log_path).ok();
+    let mut tail = File::open(if structured { &steps_path } else { &log_path }).ok();
     let mut tail_at = 0u64;
+    let mut partial = String::new();
+    let mut display = if structured {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok()
+    } else {
+        None
+    };
     let _ = ctx.state("running", None, 0, None);
 
     let start = Instant::now();
@@ -362,7 +386,7 @@ fn one(
         if child.try_wait().ok().flatten().is_some() {
             break;
         }
-        stream(&mut tail, &mut tail_at);
+        stream(&mut tail, &mut tail_at, &mut partial, display.as_mut());
         let log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
         let sig = signature(run_dir, log_len);
         if sig != last_sig {
@@ -433,7 +457,8 @@ fn one(
         Ok(s) => s.code().map(|c| c as i64).unwrap_or(-1),
         Err(_) => -1,
     };
-    stream(&mut tail, &mut tail_at);
+    stream(&mut tail, &mut tail_at, &mut partial, display.as_mut());
+    flush_partial(&mut partial, display.as_mut());
     let elapsed = start.elapsed().as_secs();
     if agent_rc != 0 && status == "complete" {
         status = "agent-error";
@@ -609,7 +634,7 @@ fn agent_command(o: &Opts, model: &str, run_dir: &Path, root: &Path, prompt_file
         // shell has to cd. Otherwise the agent edits whichever directory
         // launched bench, and this run directory never changes.
         Backend::Opencode => Ok(format!(
-            "cd {dir} && opencode --standalone run --model {model} --auto \"$(cat {prompt})\""
+            "cd {dir} && opencode --standalone run --format json --model {model} --auto \"$(cat {prompt})\""
         )),
         // -l 0 turns off mini's $3 cost cap, which a local model trips or
         // never accounts for. --exit-immediately keeps a finished run from
@@ -684,8 +709,10 @@ fn read_pid(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// Copy whatever the agent has appended to its log to ours.
-fn stream(file: &mut Option<File>, at: &mut u64) {
+/// Copy whatever the agent has appended to its log to ours. In structured
+/// mode the file is opencode's JSONL: complete lines are rendered into the
+/// human log and to our stdout, and a half-written line waits for the rest.
+fn stream(file: &mut Option<File>, at: &mut u64, partial: &mut String, mut display: Option<&mut File>) {
     let Some(f) = file.as_mut() else { return };
     let len = match f.metadata() {
         Ok(m) => m.len(),
@@ -693,6 +720,7 @@ fn stream(file: &mut Option<File>, at: &mut u64) {
     };
     if len < *at {
         *at = 0; // the log was replaced
+        partial.clear();
     }
     if len == *at {
         return;
@@ -702,10 +730,94 @@ fn stream(file: &mut Option<File>, at: &mut u64) {
     }
     let mut buf = vec![0u8; (len - *at).min(1 << 20) as usize];
     if let Ok(n) = f.read(&mut buf) {
-        let mut out = std::io::stdout();
-        let _ = out.write_all(&buf[..n]);
-        let _ = out.flush();
         *at += n as u64;
+        let text = String::from_utf8_lossy(&buf[..n]);
+        if display.is_none() {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(&buf[..n]);
+            let _ = out.flush();
+            return;
+        }
+        partial.push_str(&text);
+        while let Some(i) = partial.find('\n') {
+            let line: String = partial.drain(..=i).collect();
+            let line = line.trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            let rendered = render_event(line);
+            if rendered.is_empty() {
+                continue;
+            }
+            if let Some(d) = display.as_mut() {
+                let _ = d.write_all(rendered.as_bytes());
+                let _ = d.flush();
+            }
+            let mut out = std::io::stdout();
+            let _ = out.write_all(rendered.as_bytes());
+            let _ = out.flush();
+        }
+    }
+}
+
+fn flush_partial(partial: &mut String, mut display: Option<&mut File>) {
+    let line = partial.trim_end();
+    if line.is_empty() {
+        partial.clear();
+        return;
+    }
+    let rendered = render_event(line);
+    if let Some(d) = display.as_mut() {
+        let _ = d.write_all(rendered.as_bytes());
+    }
+    let mut out = std::io::stdout();
+    let _ = out.write_all(rendered.as_bytes());
+    partial.clear();
+}
+
+/// One opencode JSONL event as the human log line(s) it stands for.
+fn render_event(line: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        return format!("{line}\n");
+    };
+    let part = &v["part"];
+    match v["type"].as_str().unwrap_or("") {
+        "text" => {
+            let t = part["text"].as_str().unwrap_or("").trim_end();
+            if t.is_empty() {
+                String::new()
+            } else {
+                format!("{t}\n")
+            }
+        }
+        "tool_use" => {
+            let tool = part["tool"].as_str().unwrap_or("tool");
+            let st = &part["state"];
+            let input = if tool == "shell" {
+                st["input"]["command"].as_str().unwrap_or("").to_string()
+            } else {
+                st["title"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| st["input"].to_string())
+            };
+            let mut s = format!("$ {input}\n");
+            for l in st["output"].as_str().unwrap_or("").lines() {
+                s.push_str(l);
+                s.push('\n');
+            }
+            s
+        }
+        "step_finish" => {
+            let t = &part["tokens"];
+            format!(
+                "-- step {} ({} in / {} out tokens)\n",
+                part["reason"].as_str().unwrap_or("?"),
+                t["input"].as_u64().unwrap_or(0),
+                t["output"].as_u64().unwrap_or(0)
+            )
+        }
+        _ => String::new(),
     }
 }
 
@@ -1349,8 +1461,9 @@ impl NetRelay {
             connect = format!("tcp:127.0.0.1:{up}");
         }
         children.push(
-            Command::new(&exe)
-                .args([
+            {
+                let mut cmd = Command::new(&exe);
+                cmd.args([
                     "relay",
                     "--listen",
                     &format!("unix:{}", sock.display()),
@@ -1361,11 +1474,21 @@ impl NetRelay {
                     &host,
                 ])
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()
-                .map_err(|e| format!("cannot start the model relay: {e}"))?,
+                .stdout(Stdio::null());
+                // Denials and errors are the one thing worth keeping: a 403
+                // the agent sees must be explainable afterwards.
+                match fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(run_dir.join(".bench").join("relay.log"))
+                {
+                    Ok(f) => cmd.stderr(Stdio::from(f)),
+                    Err(_) => cmd.stderr(Stdio::null()),
+                };
+                cmd.process_group(0)
+                    .spawn()
+                    .map_err(|e| format!("cannot start the model relay: {e}"))?
+            },
         );
         for _ in 0..100 {
             if sock.exists() {
@@ -1549,6 +1672,7 @@ fn worker(mut client: Conn, connect: &str, allow_host: Option<&str>, model_api: 
         }
     }
     if model_api && !allowed(&head, allow_host) {
+        eprintln!("relay: denied {}", request_line(&head));
         deny(&mut client);
         return;
     }
@@ -1570,21 +1694,39 @@ fn worker(mut client: Conn, connect: &str, allow_host: Option<&str>, model_api: 
         // its body is framed by Content-Length rather than blind-copied.
         let mut pending = head;
         loop {
-            if !allowed(&pending, allow_host) {
+            // A read can return the head and part of the body together: split
+            // them so the body is forwarded exactly once.
+            let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") else {
+                eprintln!("relay: denied a malformed request");
+                deny(&mut cr);
+                break;
+            };
+            let head_bytes = pending[..end + 4].to_vec();
+            let extra = pending[end + 4..].to_vec();
+            if !allowed(&head_bytes, allow_host) {
+                eprintln!("relay: denied {}", request_line(&head_bytes));
                 deny(&mut cr);
                 break;
             }
-            if server.write_all(&pending).is_err() {
+            // Browser-only headers are not part of a model API request, and a
+            // local server with a CORS allow-list refuses an unexpected Origin.
+            if server.write_all(&clean_head(&head_bytes)).is_err() {
                 break;
             }
-            if header_has(&pending, "transfer-encoding:") {
+            let mut left = content_length(&head_bytes).unwrap_or(0);
+            let take = (extra.len() as u64).min(left) as usize;
+            if take > 0 {
+                if server.write_all(&extra[..take]).is_err() {
+                    break;
+                }
+                left -= take as u64;
+            }
+            if left > 0 && !forward_body(&mut cr, &mut server, left) {
+                break;
+            }
+            if header_has(&head_bytes, "transfer-encoding:") {
                 // Chunked requests cannot be framed without parsing the
                 // chunks, so the connection ends after this one.
-                break;
-            }
-            if let Some(n) = content_length(&pending)
-                && !forward_body(&mut cr, &mut server, n)
-            {
                 break;
             }
             pending.clear();
@@ -1596,8 +1738,42 @@ fn worker(mut client: Conn, connect: &str, allow_host: Option<&str>, model_api: 
     let _ = t.join();
 }
 
+/// The request head without browser-only headers (`Origin`, `Sec-Fetch-*`),
+/// which a model API neither needs nor always tolerates.
+fn clean_head(head: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(head);
+    let mut out = String::new();
+    for (i, line) in text.split("\r\n").enumerate() {
+        if i == 0 {
+            out.push_str(line);
+            out.push_str("\r\n");
+            continue;
+        }
+        if line.is_empty() {
+            break;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("origin:") || lower.starts_with("sec-fetch-") {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
 fn deny(c: &mut Conn) {
     let _ = c.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+}
+
+/// The first line of a request, for the relay log.
+fn request_line(head: &[u8]) -> String {
+    String::from_utf8_lossy(head)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Read one HTTP request head, or the first TLS record; `None` at EOF.
@@ -1672,7 +1848,20 @@ fn allowed(head: &[u8], allow_host: Option<&str>) -> bool {
     let (Some(m), Some(path)) = (it.next(), it.next()) else { return false };
     let path = path.split('?').next().unwrap_or("");
     match m {
-        "GET" | "HEAD" => matches!(path, "/models" | "/v1/models" | "/health" | "/props" | "/api/tags"),
+        "GET" | "HEAD" => {
+            matches!(
+                path,
+                "/models"
+                    | "/v1/models"
+                    | "/health"
+                    | "/props"
+                    | "/api/tags"
+                    | "/api/ps"
+                    | "/api/show"
+                    | "/slots"
+                    | "/metrics"
+            ) || path.starts_with("/v1/models/")
+        }
         "POST" => [
             "/chat/completions",
             "/completions",
@@ -1681,6 +1870,7 @@ fn allowed(head: &[u8], allow_host: Option<&str>) -> bool {
             "/messages",
             "/rerank",
             "/tokenize",
+            "/detokenize",
         ]
         .iter()
         .any(|s| path.ends_with(s)),
@@ -1965,9 +2155,12 @@ fn sandbox_command(agent: &str, run_dir: &Path, home: &Path, relay: Option<&NetR
         }
     }
     // The private home is a scratch tmpfs: nothing may be written there either.
-    a.extend(["--remount-ro".into(), "/home".into()]);
     let rd = run_dir.to_string_lossy().into_owned();
+    // The run directory is bound before /home is remounted read-only: the
+    // mount point may be under the hidden home, and bwrap creates its parents
+    // in the writable tmpfs. A nested bind is not affected by the remount.
     a.extend(["--bind".into(), rd.clone(), rd.clone()]);
+    a.extend(["--remount-ro".into(), "/home".into()]);
     let path = format!("{real_home}/.cargo/bin:{real_home}/.opencode/bin:/usr/local/bin:/usr/bin:/bin");
     let env = [
         ("HOME", home.to_string_lossy().into_owned()),

@@ -202,11 +202,11 @@ while it is being graded.
 
 ### Supervision and limits
 
-- `--stall` (default 900s) cuts off a run that produced no transcript line, changed no file
+- `--stall` (default 1800s) cuts off a run that produced no transcript line, changed no file
   under `tasks/`, burned no CPU in its process tree, and had no model request in flight for
   that long. A slow but working model is never cut off.
-- `--timeout` (default 2700s) is the hard wall clock; `--kill-after` (default 30s) is the gap
-  between SIGTERM and SIGKILL.
+- `--timeout` (default 0, no wall-clock limit) is an optional hard backstop; `--kill-after`
+  (default 30s) is the gap between SIGTERM and SIGKILL.
 - The agent runs in its own process group, so a cutoff takes its helpers with it.
 - `--file-limit` (MiB, default 1024) caps one file; `--proc-limit` and `--mem-limit` are off by
   default.

@@ -24,5 +24,5 @@ Do exactly two passes, then stop:
 2. Read that run's `FAILURES` section. Fix only the listed checks, then run `./run_tests.sh` once
    more and report its `SOLVED` and `TOTAL` lines. Do not start a third pass.
 
-The whole run has a 45 minute wall clock, and it is cut off after 15 minutes without a change.
+The whole run has no wall-clock limit, and it is cut off after 30 minutes without a change.
 Spend that on the tasks, not on re-reading files you have already read.

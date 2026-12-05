@@ -80,11 +80,12 @@ enum Cmd {
         /// Which markdown the agent sees: harness | all | keep.
         #[arg(long, default_value = "harness")]
         md: String,
-        /// Hard wall-clock limit in seconds (0 = none).
-        #[arg(long, default_value_t = 2700)]
+        /// Hard wall-clock limit in seconds (0 = none: only the no-progress
+        /// limit ends a run).
+        #[arg(long, default_value_t = 0)]
         timeout: u64,
         /// Cut off after this many seconds without a change (0 = off).
-        #[arg(long, default_value_t = 900)]
+        #[arg(long, default_value_t = 1800)]
         stall: u64,
         /// Seconds between SIGTERM and SIGKILL on a cutoff.
         #[arg(long, default_value_t = 30)]
@@ -240,7 +241,7 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         port: u16,
         /// Lines of agent output to embed.
-        #[arg(long, default_value_t = 12)]
+        #[arg(long, default_value_t = 200)]
         tail: usize,
     },
 }
