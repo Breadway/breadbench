@@ -39,7 +39,9 @@ pub struct ClientCore {
     app: String,
     state: State,
     subscriptions: Vec<String>,
-    generation: u64,
+    /// The newest accepted generation; `None` before the first connection, so
+    /// generation 0 is not mistaken for "nothing accepted yet".
+    generation: Option<u64>,
     next_event_id: u64,
 }
 
@@ -52,7 +54,7 @@ impl ClientCore {
             app: app.into(),
             state: State::Disconnected,
             subscriptions: Vec::new(),
-            generation: 0,
+            generation: None,
             next_event_id: 1,
         })
     }
@@ -88,14 +90,14 @@ impl ClientCore {
         if !matches!(self.state, State::Connecting { .. }) {
             return Err(ClientError::NotConnecting);
         }
-        if generation <= self.generation {
+        if self.generation.is_some_and(|g| generation <= g) {
             return Err(ClientError::StaleGeneration);
         }
         let commands = match api_version {
             Some(v) => version_at_least_1_7(v)?,
             None => false,
         };
-        self.generation = generation;
+        self.generation = Some(generation);
         self.state = State::Online {
             generation,
             commands,
@@ -126,7 +128,7 @@ impl ClientCore {
     }
     pub fn generation(&self) -> Option<u64> {
         match self.state {
-            State::Online { generation, .. } => Some(generation),
+            State::Online { .. } => self.generation,
             _ => None,
         }
     }

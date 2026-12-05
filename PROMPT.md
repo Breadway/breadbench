@@ -1,7 +1,7 @@
 You are working alone in a practical Rust systems benchmark. Implement the tasks in this session.
 Do not spawn agents or delegate work.
 
-There are seventeen crates under `tasks/`. They model pure-Rust components from a reactive desktop
+There are twenty-two crates under `tasks/`. They model pure-Rust components from a reactive desktop
 and local-inference ecosystem. They deliberately exclude GTK rendering and hardware access so
 the same behavioral contracts can be evaluated on any machine.
 
@@ -22,6 +22,11 @@ the same behavioral contracts can be evaluated on any machine.
     15_cuda_link_audit     build-script link ordering and CUDA runtime dependency auditing
     16_frame_codec         incremental length-prefixed decoding across arbitrary chunks
     17_event_replay        bug fix for subscription removal in a replaying event bus
+    18_pool_runtime        multi-module worker pool: repair the build and the scheduler
+    19_hyprctl_dispatch    bug fix: a refused dispatch must not report success
+    20_delivery_workflow   branches, issue states and exact-head merge guards
+    21_infra_incident      diagnose a 502 from captured edge, compose and log evidence
+    22_training_loop       a bounded training lane: real gradients and reproducible eval
 
 Read every task's `TASK.md` and visible tests before editing. Each task API is its crate's
 `src/lib.rs`; implement that API without changing signatures. The tests include integration

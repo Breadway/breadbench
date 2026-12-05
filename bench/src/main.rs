@@ -3,6 +3,7 @@ mod project;
 mod rules;
 mod run;
 mod score;
+mod serve;
 mod tui;
 mod verify;
 mod watch;
@@ -30,12 +31,13 @@ enum Cmd {
         meta: Vec<String>,
         #[arg(short, long)]
         quiet: bool,
-        /// Seed for the held-out randomised tests.
+        /// Seed for the held-out randomised tests. By default this seed and
+        /// the next two are run, and the headline score is their mean.
         #[arg(long, default_value_t = 0xC0FFEE)]
         seed: u64,
-        /// Extra seeds to re-run both suites with, comma-separated, e.g. 1,2,3.
-        /// Staging (and the build) is shared, so a sweep is much cheaper than
-        /// three separate scores. The first seed becomes the reported score.
+        /// Seeds to re-run both suites with, comma-separated, e.g. 1,2,3
+        /// (default: the seed and the next two). Staging and the build are
+        /// shared, so a sweep is much cheaper than separate scores.
         #[arg(long)]
         seeds: Option<String>,
         /// Also run the unsafe tasks under miri (needs a nightly toolchain).
@@ -127,6 +129,9 @@ enum Cmd {
         /// and model servers need a lot, so this is off by default).
         #[arg(long, default_value_t = 0)]
         mem_limit: u64,
+        /// Run the agent without the bubblewrap sandbox (not recommended).
+        #[arg(long)]
+        no_sandbox: bool,
         #[arg(short, long)]
         quiet: bool,
     },
@@ -190,8 +195,7 @@ enum Cmd {
         confirm_start: bool,
     },
     /// Every scored run under a run root, best first, with repeats grouped.
-    Board {
-        /// Where the run directories live (default: $BENCH_RUN_ROOT, else $HOME/LLM-Bench-Rust).
+    Board {        /// Where the run directories live (default: $BENCH_RUN_ROOT, else $HOME/LLM-Bench-Rust).
         #[arg(long)]
         run_root: Option<PathBuf>,
         #[arg(long)]
@@ -208,18 +212,49 @@ enum Cmd {
         #[arg(long)]
         no_repeats: bool,
     },
+    /// Internal: the model-API relay the sandbox reaches the model through.
+    Relay {        /// tcp:ADDR or unix:PATH to listen on.
+        #[arg(long)]
+        listen: String,
+        /// tcp:HOST:PORT or unix:PATH to forward to.
+        #[arg(long)]
+        connect: String,
+        /// Pin TLS connections to this server name.
+        #[arg(long)]
+        allow_host: Option<String>,
+        /// Admit only model API requests.
+        #[arg(long)]
+        model_api: bool,
+    },
+    /// Serve the live run view in a browser (loopback HTTP dashboard).
+    Serve {
+        /// The run directory to serve (default: the run root with --all).
+        target: Option<PathBuf>,
+        /// Where run directories live.
+        #[arg(long)]
+        run_root: Option<PathBuf>,
+        /// Serve the whole run root, not one run.
+        #[arg(long)]
+        all: bool,
+        /// Port to listen on (0 = let the kernel pick a free one).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Lines of agent output to embed.
+        #[arg(long, default_value_t = 12)]
+        tail: usize,
+    },
 }
 
 fn main() {
     let cli = Cli::parse();
-    let root = project::find_root();
     let code = match cli.cmd {
         Cmd::Score { run_dir, json, meta, quiet, seed, seeds, miri, no_clippy, no_hidden } => {
+            let root = project::find_root();
             let meta = meta.iter().filter_map(|m| m.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
             let run_dir = run_dir.canonicalize().unwrap_or(run_dir);
             score::run(&root, &score::Opts { run_dir, json, meta, quiet, seed, seeds: parse_seeds(seeds.as_deref()), miri, clippy: !no_clippy, hidden: !no_hidden })
         }
-        Cmd::Verify { learn, only } => verify::run(&root, learn, &only),
+        Cmd::Verify { learn, only } => verify::run(&project::find_root(), learn, &only),
         Cmd::Tui { run_root, models, list, start, name, stop, queue, extra, no_mouse, confirm_start } => {
             let run_root = run_root.unwrap_or_else(default_run_root);
             tui::run(&tui::Opts { run_root, models, list, start, name, stop, queue, extra, no_mouse, confirm_start })
@@ -228,7 +263,14 @@ fn main() {
             let run_root = run_root.unwrap_or_else(default_run_root);
             board::run(&board::Opts { run_root, json, csv, all, sort, repeats: !no_repeats })
         }
-        Cmd::Run { model, backend, agent, run_root, name, md, timeout, stall, kill_after, server, force, dry_run, repeat, meta, seed, seeds, no_hidden, no_clippy, file_limit, proc_limit, mem_limit, quiet } => {
+        Cmd::Relay { listen, connect, allow_host, model_api } => {
+            run::relay(&listen, &connect, allow_host.as_deref(), model_api)
+        }
+        Cmd::Serve { target, run_root, all, port, tail } => {
+            let run_root = Some(run_root.unwrap_or_else(default_run_root));
+            serve::run(&serve::Opts { target, run_root, all, port, tail })
+        }
+        Cmd::Run { model, backend, agent, run_root, name, md, timeout, stall, kill_after, server, force, dry_run, repeat, meta, seed, seeds, no_hidden, no_clippy, file_limit, proc_limit, mem_limit, no_sandbox, quiet } => {
             let Some(backend) = run::Backend::parse(&backend) else {
                 eprintln!("run: --backend must be opencode, mini or cmd");
                 std::process::exit(2);
@@ -239,6 +281,7 @@ fn main() {
             };
             let meta = meta.iter().filter_map(|m| m.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
             let run_root = run_root.unwrap_or_else(default_run_root);
+            let root = project::find_root();
             run::run(&root, &run::Opts {
                 model,
                 backend,
@@ -261,6 +304,7 @@ fn main() {
                 file_limit,
                 proc_limit,
                 mem_limit,
+                sandbox: !no_sandbox,
                 quiet,
             })
         }
@@ -268,7 +312,7 @@ fn main() {
             let run_root = Some(run_root.unwrap_or_else(default_run_root));
             watch::run(&watch::Opts { target, run_root, all, interval, once, keep, tail, plain })
         }
-        Cmd::Pristine { dest } => match pristine(&root, &dest) {
+        Cmd::Pristine { dest } => match pristine(&project::find_root(), &dest) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("pristine: {e}");
@@ -293,7 +337,7 @@ pub fn default_run_root() -> PathBuf {
         return PathBuf::from(p);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("LLM-Bench-Rust")
+    PathBuf::from(home).join("Projects/machine-learning/results/breadbench")
 }
 
 pub fn pristine(root: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {

@@ -24,6 +24,8 @@ The rest of the contract, which the held-out suite also checks:
   If events between `seq` and the oldest retained event have been evicted, it returns
   `ReplayError::Gap { oldest }` instead of a partial answer.
 - `Bus::new(capacity)` retains at most `capacity` events, evicting the oldest publish first.
+  With `capacity == 0` nothing is retained, and `replay_since` returns an empty `Ok` for any
+  argument: there is no retained event to name a gap against.
 
 Keep the public API and the module layout. Do not edit `tests/visible.rs` or `TASK.md`; make the
 implementation agree with this behavior.

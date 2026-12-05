@@ -6,4 +6,4 @@ hidden_budget = 111
 hard = true
 timeout = 120
 allow_unsafe = false
-forbid = ['\\bunsafe\\b']
+forbid = ['\bunsafe\b']

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -26,6 +26,9 @@ pub enum Kind {
     /// Ship a correct implementation that breaks its own structural rules; the
     /// model rewrites it without changing behaviour.
     Refactor,
+    /// Ship source that does not compile; the model repairs the build and the
+    /// behaviour its `TASK.md` describes.
+    Compile,
 }
 
 impl Kind {
@@ -33,6 +36,7 @@ impl Kind {
         match s.trim() {
             "bugfix" | "bug-fix" => Kind::Bugfix,
             "refactor" => Kind::Refactor,
+            "compile" | "compile-fix" => Kind::Compile,
             _ => Kind::Implement,
         }
     }
@@ -41,6 +45,7 @@ impl Kind {
             Kind::Implement => "implement",
             Kind::Bugfix => "bugfix",
             Kind::Refactor => "refactor",
+            Kind::Compile => "compile",
         }
     }
 }
@@ -135,6 +140,10 @@ pub fn kind_note(s: &TaskSpec) -> Option<String> {
             "{}: every check below passes as shipped - this is a *refactor*: TASK.md lists the structural rules the source still breaks and the behaviour it must keep",
             s.name
         )),
+        Kind::Compile => Some(format!(
+            "{}: this task does not compile as shipped - TASK.md is the contract: repair the build, then make the behaviour match",
+            s.name
+        )),
     }
 }
 
@@ -213,6 +222,10 @@ pub struct Env {
     pub seed: u64,
     /// Maintainer mode: sections report the checks they really ran.
     pub learn: bool,
+    /// Run the compiler and the test binaries in a bubblewrap sandbox: no
+    /// network, no real home, the tree as the only writable place. Set by the
+    /// scorer and `verify`, never by the agent's own `./run_tests.sh`.
+    pub sandbox: bool,
 }
 
 impl Env {
@@ -221,8 +234,80 @@ impl Env {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(60);
-        Env { root: root.to_path_buf(), target_dir: None, timeout: Duration::from_secs(timeout), seed: 0xC0FFEE, learn: false }
+        Env { root: root.to_path_buf(), target_dir: None, timeout: Duration::from_secs(timeout), seed: 0xC0FFEE, learn: false, sandbox: false }
     }
+}
+
+/// Is bubblewrap installed? The grading sandbox degrades to an unsandboxed run
+/// (with a warning from the caller) on machines that do not have it.
+pub fn bwrap_available() -> bool {
+    std::env::var("PATH")
+        .map(|p| p.split(':').any(|d| Path::new(d).join("bwrap").is_file()))
+        .unwrap_or(false)
+}
+
+/// Wrap a command in bubblewrap when the environment asks for it: a private
+/// home, no network, a read-only system, and only `writable` bound read-write.
+fn sandboxed(cmd: Command, env: &Env, writable: &[&Path]) -> Command {
+    if !env.sandbox || !bwrap_available() {
+        return cmd;
+    }
+    let real_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    let mut out = Command::new("bwrap");
+    out.args([
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--unshare-net",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--unshare-ipc",
+    ]);
+    for p in ["/usr", "/etc"] {
+        if Path::new(p).exists() {
+            out.args(["--ro-bind", p, p]);
+        }
+    }
+    for p in ["/bin", "/lib", "/lib64", "/lib32", "/sbin"] {
+        let path = Path::new(p);
+        if let Ok(target) = std::fs::read_link(path) {
+            out.arg("--symlink").arg(target).arg(p);
+        } else if path.exists() {
+            out.args(["--ro-bind", p, p]);
+        }
+    }
+    out.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", "/tmp/home"]);
+    out.args(["--tmpfs", "/home", "--dir", &real_home]);
+    for sub in [".cargo", ".rustup"] {
+        let src = Path::new(&real_home).join(sub);
+        if src.exists() {
+            let s = src.to_string_lossy().into_owned();
+            out.args(["--ro-bind", &s, &s]);
+        }
+    }
+    for w in writable {
+        let s = w.to_string_lossy().into_owned();
+        out.args(["--bind", &s, &s]);
+    }
+    out.args(["--setenv", "HOME", "/tmp/home"]);
+    out.arg("--setenv").arg("RUSTUP_HOME").arg(format!("{real_home}/.rustup"));
+    out.arg("--setenv").arg("CARGO_HOME").arg(format!("{real_home}/.cargo"));
+    out.arg("--setenv").arg("PATH").arg(format!("{real_home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"));
+    out.args(["--setenv", "TMPDIR", "/tmp"]);
+    out.args(["--setenv", "CARGO_NET_OFFLINE", "true"]);
+    if let Some(dir) = cmd.get_current_dir() {
+        out.arg("--chdir").arg(dir);
+    }
+    for (k, v) in cmd.get_envs() {
+        if let Some(v) = v {
+            out.arg("--setenv").arg(k).arg(v);
+        }
+    }
+    out.arg("--").arg(cmd.get_program());
+    for a in cmd.get_args() {
+        out.arg(a);
+    }
+    out
 }
 
 // -------------------------------------------------------------------- build
@@ -261,7 +346,86 @@ fn cargo(env: &Env) -> Command {
     if let Some(t) = &env.target_dir {
         c.env("CARGO_TARGET_DIR", t);
     }
-    c
+    let mut writable = vec![env.root.as_path()];
+    if let Some(t) = &env.target_dir {
+        writable.push(t.as_path());
+    }
+    sandboxed(c, env, &writable)
+}
+
+/// A single build must not hang the whole suite: a pathological macro, a
+/// deadlocked build script or a stuck linker would otherwise block forever.
+/// `BENCH_BUILD_TIMEOUT` overrides the default (600s).
+fn build_limit() -> Duration {
+    let secs = std::env::var("BENCH_BUILD_TIMEOUT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    Duration::from_secs(secs.max(1))
+}
+
+/// Kill a process group led by `pid`, best effort. The child was spawned with
+/// `process_group(0)`, so its helpers (rustc, build scripts) are in the group.
+fn kill_group(pid: u32) {
+    let _ = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -s KILL -- -{pid} 2>/dev/null || kill -s KILL {pid} 2>/dev/null"))
+        .status();
+}
+
+/// Run a command with a wall-clock limit, draining both pipes on threads so a
+/// chatty compiler cannot deadlock on a full pipe. `None` means it was killed
+/// at the limit. Output is capped so a runaway program cannot exhaust memory.
+pub fn output_with_limit(mut cmd: Command, limit: Duration) -> std::io::Result<Option<std::process::Output>> {
+    const CAP: u64 = 16 << 20;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let (otx, orx) = mpsc::channel();
+    let (etx, erx) = mpsc::channel();
+    let so = child.stdout.take().unwrap();
+    let se = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = so.take(CAP).read_to_end(&mut s);
+        let _ = otx.send(s);
+    });
+    std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = se.take(CAP).read_to_end(&mut s);
+        let _ = etx.send(s);
+    });
+    let start = Instant::now();
+    let mut timed_out = false;
+    let mut status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                status = Some(s);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                kill_group(pid);
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+        if start.elapsed() > limit {
+            timed_out = true;
+            kill_group(pid);
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let stdout = orx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    let stderr = erx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    if timed_out {
+        return Ok(None);
+    }
+    Ok(Some(std::process::Output { status: status.unwrap(), stdout, stderr }))
 }
 
 /// Build the `test` target of every listed task in one `cargo` run
@@ -274,13 +438,14 @@ pub fn build(env: &Env, specs: &[&TaskSpec], test: &str) -> HashMap<String, Resu
         cmd.args(["-p", &s.krate]);
     }
     cmd.args(["--test", test]);
-    let out = cmd.stdin(Stdio::null()).output();
+    let out = output_with_limit(cmd, build_limit());
     let mut exes: HashMap<String, PathBuf> = HashMap::new();
     let mut msgs: HashMap<String, Vec<String>> = HashMap::new();
     let mut fatal = Vec::new();
     match out {
         Err(e) => fatal.push(format!("could not run cargo: {e}")),
-        Ok(o) => {
+        Ok(None) => fatal.push(format!("cargo build timed out after {}s", build_limit().as_secs())),
+        Ok(Some(o)) => {
             for line in String::from_utf8_lossy(&o.stdout).lines() {
                 let Some(s) = specs.iter().find(|s| line.contains(&format!("#{}@", s.krate))) else { continue };
                 if line.contains("\"reason\":\"compiler-artifact\"")
@@ -326,10 +491,16 @@ pub fn run_exe(env: &Env, spec: &TaskSpec, test: &str, exe: &Path) -> TaskResult
     if env.learn {
         cmd.env("BENCH_LEARN", "1");
     }
+    let mut writable = vec![spec.dir.as_path()];
+    if let Some(t) = &env.target_dir {
+        writable.push(t.as_path());
+    }
+    let mut cmd = sandboxed(cmd, env, &writable);
     let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -337,16 +508,16 @@ pub fn run_exe(env: &Env, spec: &TaskSpec, test: &str, exe: &Path) -> TaskResult
     };
     let (otx, orx) = mpsc::channel();
     let (etx, erx) = mpsc::channel();
-    let mut so = child.stdout.take().unwrap();
-    let mut se = child.stderr.take().unwrap();
+    let so = child.stdout.take().unwrap();
+    let se = child.stderr.take().unwrap();
     std::thread::spawn(move || {
         let mut s = Vec::new();
-        let _ = so.read_to_end(&mut s);
+        let _ = so.take(16 << 20).read_to_end(&mut s);
         let _ = otx.send(s);
     });
     std::thread::spawn(move || {
         let mut s = Vec::new();
-        let _ = se.read_to_end(&mut s);
+        let _ = se.take(16 << 20).read_to_end(&mut s);
         let _ = etx.send(s);
     });
     let limit = spec_timeout(spec, env);
@@ -359,7 +530,8 @@ pub fn run_exe(env: &Env, spec: &TaskSpec, test: &str, exe: &Path) -> TaskResult
         }
         if start.elapsed() > limit {
             timed_out = true;
-            let _ = child.kill();
+            // The whole group, so helpers the test spawned cannot outlive it.
+            kill_group(child.id());
             let _ = child.wait();
             break None;
         }
@@ -369,17 +541,19 @@ pub fn run_exe(env: &Env, spec: &TaskSpec, test: &str, exe: &Path) -> TaskResult
     let stderr = String::from_utf8_lossy(&erx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()).into_owned();
     let mut r = parse_output(spec, test, &stdout);
     r.secs = start.elapsed().as_secs_f64();
-    if r.status != Status::Ok && !r.sections.is_empty() || r.status == Status::Ok {
-        // keep parsed status
-    }
     let died = !stdout.lines().any(|l| l.starts_with("BENCH-TOTAL "));
-    if died {
+    let signalled = status.and_then(|s| s.signal());
+    if died || timed_out || signalled.is_some() {
         r.status = if timed_out { Status::Timeout } else { Status::RuntimeError };
+        // An abnormal ending is never a solved task, whatever the process
+        // managed to print before it died.
+        r.pass = r.pass.min(r.budget.saturating_sub(1));
+        r.fail = r.budget - r.pass;
         let why = if timed_out {
             format!("timed out after {}s", limit.as_secs())
         } else if stderr.contains("overflowed its stack") {
             "the test process overflowed its stack (unbounded recursion?)".to_string()
-        } else if let Some(sig) = status.and_then(|s| s.signal()) {
+        } else if let Some(sig) = signalled {
             format!("the test process was killed by signal {sig}")
         } else {
             "the test process exited before finishing".to_string()
@@ -397,10 +571,12 @@ fn parse_output(spec: &TaskSpec, test: &str, out: &str) -> TaskResult {
     let mut sections = Vec::new();
     let mut detail: Vec<String> = Vec::new();
     let mut declared = 0usize;
-    let mut total: Option<(usize, usize, usize)> = None;
+    let mut declared_count = 0usize;
+    let mut totals: Vec<(usize, usize, usize)> = Vec::new();
     for line in out.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if let Some(rest) = line.strip_prefix("BENCH-BUDGET ") {
+            declared_count += 1;
             declared = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("BENCH-SECTION ") {
             // Section names contain spaces, so take the three counters from the
@@ -414,23 +590,63 @@ fn parse_output(spec: &TaskSpec, test: &str, out: &str) -> TaskResult {
             }
         } else if line.starts_with("BENCH-TOTAL ") && f.len() == 4 {
             let n = |i: usize| f[i].parse().unwrap_or(0);
-            total = Some((n(1), n(2), n(3)));
+            totals.push((n(1), n(2), n(3)));
         } else if line.starts_with("FAIL ") || line.starts_with("  ") || line.starts_with("BUDGET MISMATCH") {
             detail.push(line.to_string());
         }
     }
     let budget = if want > 0 { want } else { declared };
-    let (pass, mut fail) = match total {
-        Some((p, f, _)) => (p, f),
+    // The terminal record is the only thing that says the suite finished, so
+    // exactly one well-formed one is required, and it has to agree with the
+    // recorded budget and with the sections that were printed before it.
+    let mut malformed = declared_count > 1 || totals.len() > 1;
+    if declared_count == 1 && want > 0 && declared != want {
+        malformed = true;
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for s in &sections {
+        if !names.insert(s.name.clone()) || s.pass + s.fail != s.budget {
+            malformed = true;
+        }
+    }
+    if !sections.is_empty() {
+        let sb: usize = sections.iter().map(|s| s.budget).sum();
+        if sb != budget {
+            malformed = true;
+        }
+    }
+    let (mut pass, mut fail) = match totals.first() {
+        Some(&(p, f, b)) => {
+            if b != budget || p + f != b {
+                malformed = true;
+            }
+            (p, f)
+        }
         None => {
             let p: usize = sections.iter().map(|s| s.pass).sum();
             (p, budget.saturating_sub(p))
         }
     };
+    pass = pass.min(budget);
     if pass + fail < budget {
         fail = budget - pass;
     }
-    let status = if fail == 0 && !out.contains("BUDGET MISMATCH") { Status::Ok } else { Status::Fail };
+    if malformed {
+        // Earned checks keep their count, but a suite with an inconsistent
+        // protocol can never be a solved task.
+        fail = fail.max(1);
+        if pass + fail > budget {
+            pass = budget.saturating_sub(fail);
+        }
+        if pass + fail < budget {
+            fail = budget - pass;
+        }
+    }
+    let status = if fail == 0 && !malformed && !out.contains("BUDGET MISMATCH") {
+        Status::Ok
+    } else {
+        Status::Fail
+    };
     TaskResult { task: spec.name.clone(), test: test.into(), status, pass, fail, budget, sections, detail, secs: 0.0 }
 }
 

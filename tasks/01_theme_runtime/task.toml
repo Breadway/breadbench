@@ -1,7 +1,7 @@
 title = "Theme tokens and app stylesheet cascade"
 crate = "t01_theme_runtime"
-budget = 279
+budget = 287
 hidden_budget = 24
 hard = true
 allow_unsafe = false
-forbid = ['\\bunsafe\\b']
+forbid = ['\bunsafe\b']

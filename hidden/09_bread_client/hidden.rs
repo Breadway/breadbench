@@ -2,10 +2,8 @@ use bench_util::{check, check_eq, section};
 use t09_bread_client::*;
 
 fn main() {
-    bench_util::budget(527);
-    section(
-        "retry saturation, event identity and reconnect replay",
-        527,
+    bench_util::budget(537);
+    section("retry saturation, event identity and reconnect replay", 537,
         20,
         || {
             let mut c = ClientCore::new("clip").unwrap();
@@ -25,6 +23,21 @@ fn main() {
                 };
                 check_eq!(retry_delay_ms(attempt), expected);
             }
+            // A failed attempt (never connected) still advances the backoff:
+            // 250, 500, then 1000 ms.
+            let mut f = ClientCore::new("bar").unwrap();
+            check_eq!(f.poll_connect(0), Some(ConnectAttempt(0)));
+            check_eq!(f.disconnected(10), Ok(260));
+            check_eq!(f.poll_connect(259), None);
+            check_eq!(f.poll_connect(260), Some(ConnectAttempt(1)));
+            check_eq!(f.disconnected(300), Ok(800));
+            check_eq!(f.poll_connect(800), Some(ConnectAttempt(2)));
+            check_eq!(f.disconnected(1_000), Ok(2_000));
+            // The first accepted generation has no lower bound.
+            let mut z = ClientCore::new("bar").unwrap();
+            check_eq!(z.poll_connect(0), Some(ConnectAttempt(0)));
+            check_eq!(z.connected(0, None), Ok(Vec::new()));
+            check_eq!(z.generation(), Some(0));
             for i in 0..256u64 {
                 let payload = i.to_le_bytes();
                 check_eq!(

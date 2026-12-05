@@ -1,0 +1,6 @@
+title = "A bounded training lane: real gradients and reproducible eval"
+crate = "t22_training_loop"
+budget = 25
+hidden_budget = 85
+allow_unsafe = false
+forbid = ['\bunsafe\b']

@@ -1,7 +1,7 @@
 title = "Tracked parameter loading and autodiff graph lifetime"
 crate = "t13_autodiff_lifetime"
 budget = 8
-hidden_budget = 1536
+hidden_budget = 1549
 hard = true
 allow_unsafe = false
-forbid = ['\\bunsafe\\b']
+forbid = ['\bunsafe\b']

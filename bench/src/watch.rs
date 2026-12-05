@@ -157,7 +157,12 @@ pub fn run(o: &Opts) -> i32 {
                 }
             }
             println!();
-            println!("run finished - result.json is written.");
+            let scored = all || path.join("result.json").is_file();
+            if scored {
+                println!("run finished - result.json is written.");
+            } else {
+                println!("run finished without a result.json (killed before scoring?).");
+            }
             return i32::from(live);
         }
         // The wait is sliced so keys are felt immediately, a signal is noticed
@@ -877,7 +882,7 @@ fn log_window(path: &Path, n: usize, back: usize) -> Vec<String> {
     v
 }
 
-fn tail(path: &Path, n: usize) -> Vec<String> {
+pub(crate) fn tail(path: &Path, n: usize) -> Vec<String> {
     let Ok(mut f) = fs::File::open(path) else {
         return vec![];
     };
@@ -1263,7 +1268,7 @@ pub(crate) fn fit(line: &str, w: usize) -> String {
 
 // --------------------------------------------------------------- dashboard
 
-fn dashboard(root: &Path, budget: Option<usize>) -> (Vec<String>, bool, bool) {
+pub(crate) fn dashboard(root: &Path, budget: Option<usize>) -> (Vec<String>, bool, bool) {
     let mut rows: Vec<(String, String, String, String, String)> = Vec::new();
     let Ok(rd) = fs::read_dir(root) else {
         return (

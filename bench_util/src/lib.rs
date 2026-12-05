@@ -12,7 +12,7 @@
 //! credit that was earned before it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::SeqCst};
@@ -27,6 +27,19 @@ static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BAD_FREES: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    /// This thread's net allocations. `leaked_by` measures this instead of the
+    /// process-wide counter, so a section thread that timed out (and is left
+    /// detached, still allocating) cannot make the next section look like it
+    /// leaked. Cross-thread frees are the one case it gets wrong, and they net
+    /// out over a before/after delta.
+    static TL_LIVE: Cell<isize> = const { Cell::new(0) };
+}
+
+fn tl_add(d: isize) {
+    let _ = TL_LIVE.try_with(|c| c.set(c.get() + d));
+}
+
 /// Install with `#[global_allocator] static A: bench_util::CountingAlloc = bench_util::CountingAlloc;`
 pub struct CountingAlloc;
 
@@ -37,6 +50,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
             LIVE.fetch_add(1, SeqCst);
             LIVE_BYTES.fetch_add(l.size() as isize, SeqCst);
             ALLOCS.fetch_add(1, SeqCst);
+            tl_add(1);
         }
         p
     }
@@ -46,6 +60,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
             LIVE.fetch_add(1, SeqCst);
             LIVE_BYTES.fetch_add(l.size() as isize, SeqCst);
             ALLOCS.fetch_add(1, SeqCst);
+            tl_add(1);
         }
         p
     }
@@ -54,6 +69,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
             BAD_FREES.fetch_add(1, SeqCst);
         }
         LIVE_BYTES.fetch_sub(l.size() as isize, SeqCst);
+        tl_add(-1);
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
@@ -82,11 +98,11 @@ pub fn bad_frees() -> usize {
     BAD_FREES.load(SeqCst)
 }
 
-/// Run `f` and report how many heap blocks it left alive.
+/// Run `f` and report how many heap blocks it left alive on this thread.
 pub fn leaked_by<R>(f: impl FnOnce() -> R) -> (R, isize) {
-    let before = live_allocs();
+    let before = TL_LIVE.with(|c| c.get());
     let r = f();
-    (r, live_allocs() - before)
+    (r, TL_LIVE.with(|c| c.get()) - before)
 }
 
 // ---------------------------------------------------------------------- rng
@@ -133,7 +149,9 @@ impl Rng {
     }
     pub fn ascii_string(&mut self, alphabet: &str, len: usize) -> String {
         let a: Vec<char> = alphabet.chars().collect();
-        (0..len).map(|_| a[self.below(a.len() as u64) as usize]).collect()
+        (0..len)
+            .map(|_| a[self.below(a.len() as u64) as usize])
+            .collect()
     }
 }
 
@@ -141,7 +159,10 @@ impl Rng {
 pub fn seed() -> u64 {
     static S: OnceLock<u64> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var("BENCH_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0xC0FFEE)
+        std::env::var("BENCH_SEED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0xC0FFEE)
     })
 }
 
@@ -236,7 +257,10 @@ fn install_hook() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         panic::set_hook(Box::new(|info| {
-            let loc = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_default();
             let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
                 s.to_string()
             } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -265,16 +289,22 @@ pub fn budget(total: usize) {
 /// budget and the suite carries on.
 pub fn section<F: FnOnce() + Send + 'static>(name: &str, budget: usize, secs: u64, f: F) {
     install_hook();
-    let c = Arc::new(Ctx { pass: AtomicUsize::new(0), fail: AtomicUsize::new(0), shown: AtomicUsize::new(0) });
+    let c = Arc::new(Ctx {
+        pass: AtomicUsize::new(0),
+        fail: AtomicUsize::new(0),
+        shown: AtomicUsize::new(0),
+    });
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c.clone());
     let (tx, rx) = mpsc::channel::<Option<String>>();
     let c2 = c.clone();
-    let spawned = std::thread::Builder::new().stack_size(8 << 20).spawn(move || {
-        LOCAL.with(|l| *l.borrow_mut() = Some(c2));
-        let r = panic::catch_unwind(AssertUnwindSafe(f));
-        let msg = r.err().map(|_| PANIC_MSG.with(|m| m.borrow().clone()));
-        let _ = tx.send(msg);
-    });
+    let spawned = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            LOCAL.with(|l| *l.borrow_mut() = Some(c2));
+            let r = panic::catch_unwind(AssertUnwindSafe(f));
+            let msg = r.err().map(|_| PANIC_MSG.with(|m| m.borrow().clone()));
+            let _ = tx.send(msg);
+        });
     let mut abnormal = false;
     let mut done = None;
     match spawned {
@@ -318,9 +348,18 @@ pub fn section<F: FnOnce() + Send + 'static>(name: &str, budget: usize, secs: u6
         return;
     }
     if abnormal {
-        fail += budget.saturating_sub(ran);
+        // A panic or a timeout is never a pass, even when the section managed
+        // to count its whole budget before dying.
+        let short = budget.saturating_sub(ran);
+        fail += short;
+        if short == 0 {
+            pass = pass.saturating_sub(1);
+            fail += 1;
+        }
     } else if ran != budget {
-        emit(&format!("BUDGET MISMATCH section {name}: ran {ran}, expected {budget}"));
+        emit(&format!(
+            "BUDGET MISMATCH section {name}: ran {ran}, expected {budget}"
+        ));
         if ran < budget {
             fail += budget - ran;
         } else {
@@ -343,7 +382,9 @@ pub fn finish() -> ! {
     let (p, f, b) = *TOTALS.lock().unwrap_or_else(|e| e.into_inner());
     let declared = DECLARED.load(SeqCst);
     if declared != b {
-        emit(&format!("BUDGET MISMATCH total: sections {b}, declared {declared}"));
+        emit(&format!(
+            "BUDGET MISMATCH total: sections {b}, declared {declared}"
+        ));
     }
     emit(&format!("BENCH-TOTAL {p} {f} {b}"));
     std::process::exit(if f == 0 && declared == b { 0 } else { 1 });
@@ -361,7 +402,10 @@ impl DropLog {
         Self::default()
     }
     pub fn track(&self, id: u32) -> Tracked {
-        Tracked { id, log: self.clone() }
+        Tracked {
+            id,
+            log: self.clone(),
+        }
     }
     /// Ids dropped so far, sorted.
     pub fn dropped(&self) -> Vec<u32> {
@@ -387,7 +431,11 @@ pub struct Tracked {
 
 impl Drop for Tracked {
     fn drop(&mut self) {
-        self.log.0.lock().unwrap_or_else(|e| e.into_inner()).push(self.id);
+        self.log
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.id);
     }
 }
 impl PartialEq for Tracked {

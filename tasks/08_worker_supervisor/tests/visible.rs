@@ -1,17 +1,16 @@
 use bench_util::{check, check_eq, section};
 use std::num::NonZeroUsize;
 use std::sync::{
-    Arc, Barrier,
     atomic::{AtomicUsize, Ordering},
-    mpsc,
+    mpsc, Arc, Barrier,
 };
 use std::thread;
 use std::time::Duration;
 use t08_worker_supervisor::*;
 
 fn main() {
-    bench_util::budget(16);
-    section("queue lifecycle and blocked waiters", 10, 15, || {
+    bench_util::budget(18);
+    section("queue lifecycle and blocked waiters", 11, 15, || {
         let q = Arc::new(BlockingQueue::new(NonZeroUsize::new(2).unwrap()));
         check_eq!(q.capacity(), 2);
         check!(q.is_empty());
@@ -34,22 +33,28 @@ fn main() {
             let q = empty.clone();
             thread::spawn(move || tx.send(q.pop()).unwrap())
         };
+        // Parked, as observed through the queue's own counter, not a sleep.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while empty.waiting().1 != 1 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        check_eq!(empty.waiting(), (0, 1), "the reader is parked");
         empty.shutdown();
         check_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), None);
         reader.join().unwrap();
     });
-    section("full queue release", 2, 10, || {
+    section("full queue release", 3, 10, || {
         let q = Arc::new(BlockingQueue::new(NonZeroUsize::new(1).unwrap()));
         q.push(10);
-        let (tx, rx) = mpsc::channel();
         let writer = {
             let q = q.clone();
-            thread::spawn(move || {
-                tx.send(()).unwrap();
-                q.push(11);
-            })
+            thread::spawn(move || q.push(11))
         };
-        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while q.waiting().0 != 1 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        check_eq!(q.waiting(), (1, 0), "the writer is parked, not spinning");
         q.shutdown();
         writer.join().unwrap();
         check_eq!(q.pop(), Some(10));
@@ -97,9 +102,7 @@ fn main() {
         done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         shutdown.join().unwrap();
     });
-    section(
-        "parallel submitters drain every accepted job",
-        1,
+    section("parallel submitters drain every accepted job", 1,
         20,
         || {
             let pool = Arc::new(ThreadPool::new(NonZeroUsize::new(4).unwrap()));

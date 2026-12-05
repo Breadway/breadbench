@@ -36,11 +36,12 @@ pub fn choose_backend(requested: Backend, states: &[ProviderState]) -> BackendCh
         }
     } else {
         let state = states.iter().find(|s| s.backend == requested);
+        // Prefer the provider's own diagnostic; without one, a configured but
+        // unusable provider is "unavailable" whatever the reason.
         let reason = match state {
-            Some(s) if !s.available => format!("{:?} provider is unavailable", requested),
-            Some(s) if !s.registered => {
+            Some(s) if !s.available || !s.registered => {
                 if s.detail.is_empty() {
-                    format!("{:?} provider registration failed", requested)
+                    format!("{:?} provider is unavailable", requested)
                 } else {
                     s.detail.clone()
                 }

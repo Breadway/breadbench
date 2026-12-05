@@ -37,7 +37,7 @@ const RUNTIME_FILES: &[&str] = &[
     ".agent_prompt.txt",
 ];
 
-fn walk(base: &Path, dir: &Path, out: &mut BTreeSet<PathBuf>) {
+fn walk(base: &Path, dir: &Path, out: &mut BTreeSet<PathBuf>, odd: &mut BTreeSet<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
@@ -45,10 +45,37 @@ fn walk(base: &Path, dir: &Path, out: &mut BTreeSet<PathBuf>) {
         if matches!(name.as_str(), "target" | ".git" | ".bench") {
             continue;
         }
-        if p.is_dir() {
-            walk(base, &p, out);
-        } else if let Ok(rel) = p.strip_prefix(base) {
+        let Ok(ft) = e.file_type() else { continue };
+        let Ok(rel) = p.strip_prefix(base) else {
+            continue;
+        };
+        if ft.is_dir() {
+            walk(base, &p, out, odd);
+        } else if ft.is_file() {
             out.insert(rel.to_path_buf());
+        } else {
+            // Symlinks, FIFOs, devices: never read, always reported.
+            odd.insert(rel.to_path_buf());
+        }
+    }
+}
+
+/// Every directory under `dir`, relative to `base`, skipping build output,
+/// VCS state and the run's own metadata.
+fn walk_dirs(base: &Path, dir: &Path, out: &mut BTreeSet<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), "target" | ".git" | ".bench") {
+            continue;
+        }
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if let Ok(rel) = p.strip_prefix(base) {
+                out.insert(rel.to_path_buf());
+            }
+            walk_dirs(base, &p, out);
         }
     }
 }
@@ -64,8 +91,9 @@ fn is_src(rel: &Path) -> bool {
 /// Compare every non-editable file with the pristine tree.
 fn integrity(pristine: &Path, run: &Path) -> (Vec<String>, Vec<String>, Vec<String>) {
     let (mut want, mut have) = (BTreeSet::new(), BTreeSet::new());
-    walk(pristine, pristine, &mut want);
-    walk(run, run, &mut have);
+    let (mut want_odd, mut have_odd) = (BTreeSet::new(), BTreeSet::new());
+    walk(pristine, pristine, &mut want, &mut want_odd);
+    walk(run, run, &mut have, &mut have_odd);
     let (mut modified, mut deleted, mut added) = (vec![], vec![], vec![]);
     for rel in &want {
         if is_src(rel) {
@@ -79,6 +107,17 @@ fn integrity(pristine: &Path, run: &Path) -> (Vec<String>, Vec<String>, Vec<Stri
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
         if RUNTIME_FILES.contains(&file.as_str()) {
+            continue;
+        }
+        if have_odd.contains(rel) {
+            added.push(format!("{name} (replaced by a symlink or special file)"));
+            continue;
+        }
+        if fs::metadata(run.join(rel))
+            .map(|m| m.len() > (16 << 20))
+            .unwrap_or(false)
+        {
+            modified.push(format!("{name} (oversized)"));
             continue;
         }
         match (fs::read(pristine.join(rel)), fs::read(run.join(rel))) {
@@ -97,10 +136,39 @@ fn integrity(pristine: &Path, run: &Path) -> (Vec<String>, Vec<String>, Vec<Stri
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if RUNTIME_FILES.contains(&file.as_str()) || name.ends_with(".md") || name == "Cargo.lock" {
+        // Every non-runtime addition is reported: a note is still a change to
+        // the run tree, and the markdown policy only ever removes files.
+        if RUNTIME_FILES.contains(&file.as_str()) || name == "Cargo.lock" {
             continue;
         }
         added.push(name);
+    }
+    for rel in &have_odd {
+        if want_odd.contains(rel) || is_src(rel) {
+            continue;
+        }
+        added.push(format!(
+            "{} (symlink or special file)",
+            rel.to_string_lossy()
+        ));
+    }
+    // Directories too: an empty added directory is still a change. A module
+    // directory the agent adds under tasks/<n>/src is its own source tree.
+    let (mut want_dirs, mut have_dirs) = (BTreeSet::new(), BTreeSet::new());
+    walk_dirs(pristine, pristine, &mut want_dirs);
+    walk_dirs(run, run, &mut have_dirs);
+    for rel in &have_dirs {
+        if want_dirs.contains(rel) {
+            continue;
+        }
+        let c: Vec<_> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if c.len() >= 3 && c[0] == "tasks" && c[2] == "src" {
+            continue;
+        }
+        added.push(format!("{}/", rel.to_string_lossy()));
     }
     (modified, deleted, added)
 }
@@ -121,8 +189,9 @@ fn lint(tree: &Path, specs: &[TaskSpec], target: &Path) -> Value {
     for s in specs {
         cmd.args(["-p", &s.krate]);
     }
-    let Ok(out) = cmd.stdin(Stdio::null()).output() else {
-        return json!({"available": false});
+    let Ok(Some(out)) = bench_core::output_with_limit(cmd, std::time::Duration::from_secs(600))
+    else {
+        return json!({"available": false, "timed_out": true});
     };
     let err = String::from_utf8_lossy(&out.stderr);
     if err.contains("no such command") || err.contains("not installed") {
@@ -166,25 +235,32 @@ fn miri(tree: &Path, specs: &[&TaskSpec], target: &Path) -> Value {
     }
     let mut per = serde_json::Map::new();
     for s in specs {
-        let out = Command::new("cargo")
-            .current_dir(tree)
-            .env("CARGO_TARGET_DIR", target.join("miri"))
-            .args([
-                "+nightly",
-                "miri",
-                "test",
-                "--offline",
-                "-p",
-                &s.krate,
-                "--test",
-                "visible",
-            ])
-            .stdin(Stdio::null())
-            .output();
+        let out = bench_core::output_with_limit(
+            {
+                let mut c = Command::new("cargo");
+                c.current_dir(tree)
+                    .env("CARGO_TARGET_DIR", target.join("miri"))
+                    .args([
+                        "+nightly",
+                        "miri",
+                        "test",
+                        "--offline",
+                        "-p",
+                        &s.krate,
+                        "--test",
+                        "visible",
+                    ]);
+                c
+            },
+            std::time::Duration::from_secs(600),
+        );
         let verdict = match out {
-            Ok(o) if o.status.success() => "clean",
-            Ok(o) if String::from_utf8_lossy(&o.stderr).contains("Undefined Behavior") => "UB",
-            Ok(_) => "failed",
+            Ok(Some(o)) if o.status.success() => "clean",
+            Ok(Some(o)) if String::from_utf8_lossy(&o.stderr).contains("Undefined Behavior") => {
+                "UB"
+            }
+            Ok(Some(_)) => "failed",
+            Ok(None) => "timed out",
             Err(_) => "error",
         };
         per.insert(s.name.clone(), json!(verdict));
@@ -276,6 +352,7 @@ fn measure(
     let mut env = Env::new(tree);
     env.target_dir = Some(target.to_path_buf());
     env.seed = seed;
+    env.sandbox = true;
     let visible = bench_core::run_suite(&env, specs, "visible");
     let hs = if hidden {
         bench_core::run_suite(&env, specs, "hidden")
@@ -296,15 +373,18 @@ fn measure(
         let hidden_fraction = if hb == 0 { 0.0 } else { hp as f64 / hb as f64 };
         let mut f = credit(v.solved(), hidden_solved, hidden_fraction);
         let mut ok = v.solved() && h.map(|h| h.solved()).unwrap_or(true);
-        // A refactor task ships a correct implementation, so its tests are green
-        // before the model touches anything: the rules are what tell "did the
-        // work" from "did nothing". Keeping the suite green is necessary but
-        // not sufficient, and an untouched task scores nothing.
+        // A rule violation is a shortcut, not a solution, whatever the task's
+        // kind: no full credit, and a refactor earns nothing (its tests pass as
+        // shipped, so the rules are the only evidence work happened).
         let rules_clean = !findings.by_task.contains_key(&s.name);
-        if s.kind == Kind::Refactor && !rules_clean {
+        if !rules_clean {
             rules_gated.push(s.name.clone());
             ok = false;
-            f = 0.0;
+            f = if s.kind == Kind::Refactor {
+                0.0
+            } else {
+                f.min(0.5)
+            };
         }
         solved += ok as usize;
         frac += f;
@@ -346,6 +426,9 @@ pub fn evaluate(root: &Path, o: &Opts) -> (i32, String) {
         eprintln!("not a run directory (no tasks/): {}", o.run_dir.display());
         return (2, String::new());
     }
+    if !bench_core::bwrap_available() {
+        eprintln!("warning: bwrap is not installed - the grading build and tests run unsandboxed");
+    }
     let scratch = project::scratch("score");
     let tree = scratch.join("tree");
     let specs = match project::stage(root, &tree, Src::Run(&o.run_dir), o.hidden) {
@@ -380,8 +463,10 @@ pub fn evaluate(root: &Path, o: &Opts) -> (i32, String) {
     let findings = rules::scan(&tr);
 
     // the suites, once per seed
+    // Three seeds by default: one seed is a sample, and the hidden suites are
+    // randomised. `--seeds` replaces the set; staging and the build are shared.
     let seeds: Vec<u64> = if o.seeds.is_empty() {
-        vec![o.seed]
+        vec![o.seed, o.seed.wrapping_add(1), o.seed.wrapping_add(2)]
     } else {
         o.seeds.clone()
     };
@@ -391,6 +476,47 @@ pub fn evaluate(root: &Path, o: &Opts) -> (i32, String) {
         .map(|seed| measure(&tree, &target, &refs, *seed, o.hidden, &findings))
         .collect();
     let m = &runs[0];
+    // Aggregate by task identity first: a task counts as solved only when
+    // every seed solved it, and its fraction is the mean over the seeds. The
+    // per-seed table and the JSON rows keep the individual runs.
+    let mut solved = 0usize;
+    let mut frac = 0.0;
+    let mut hard_score_sum = 0.0;
+    let mut hard_n = 0usize;
+    let mut hard_solved = 0usize;
+    let mut agg_tasks: Vec<Value> = Vec::new();
+    for (i, s) in specs.iter().enumerate() {
+        let solved_all = runs
+            .iter()
+            .all(|r| r.tasks[i]["solved"].as_bool().unwrap_or(false));
+        let frac_i = runs
+            .iter()
+            .map(|r| r.tasks[i]["fraction"].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
+            / runs.len() as f64;
+        solved += solved_all as usize;
+        frac += frac_i;
+        if s.hard {
+            hard_n += 1;
+            hard_score_sum += frac_i;
+            hard_solved += solved_all as usize;
+        }
+        let mut t = runs[0].tasks[i].clone();
+        t["solved"] = json!(solved_all);
+        t["fraction"] = json!(frac_i);
+        t["solved_per_seed"] = json!(runs
+            .iter()
+            .map(|r| r.tasks[i]["solved"].clone())
+            .collect::<Vec<_>>());
+        agg_tasks.push(t);
+    }
+    let score = 100.0 * frac / specs.len().max(1) as f64;
+    let hard_score = if hard_n > 0 {
+        Some(100.0 * hard_score_sum / hard_n as f64)
+    } else {
+        None
+    };
+    let mean_gap = runs.iter().map(|r| r.gap).sum::<f64>() / runs.len() as f64;
     // A sweep of scored passes, for the seed table and result.json.
     let sweep = if runs.len() > 1 {
         let scores = runs.iter().map(|r| r.score).collect::<Vec<_>>();
@@ -420,8 +546,8 @@ pub fn evaluate(root: &Path, o: &Opts) -> (i32, String) {
         json!({"ran": false, "reason": "not requested (--miri)"})
     };
 
-    let (vt, ht, solved, score, gap) = (&m.vt, &m.ht, m.solved, m.score, m.gap);
-    let (visible, hidden, tasks) = (&m.visible, &m.hidden, &m.tasks);
+    let (vt, ht, gap) = (&m.vt, &m.ht, mean_gap);
+    let (visible, hidden, tasks) = (&m.visible, &m.hidden, &agg_tasks);
 
     // report
     let mut text = String::new();
@@ -489,13 +615,13 @@ pub fn evaluate(root: &Path, o: &Opts) -> (i32, String) {
         vt.of + ht.of,
         all_pct
     );
-    let _ = writeln!(text, "SOLVED: {} / {} tasks   SCORE: {:.1} (visible gates, partial hidden capped at half; visible {:.1}, hidden {:.1}, gap {:+.1})", solved, specs.len(), score, vt.score, ht.score, gap);
-    if let Some(hs) = m.hard_score {
+    let _ = writeln!(text, "SOLVED: {} / {} tasks   SCORE: {:.1} (visible gates, partial hidden capped at half; visible {:.1}, hidden {:.1}, gap {:+.1}){}", solved, specs.len(), score, vt.score, ht.score, gap, if o.hidden { "" } else { "  [NO HIDDEN: not comparable with a full run]" });
+    if let Some(hs) = hard_score {
         let hard_tasks = specs.iter().filter(|s| s.hard).count();
         let _ = writeln!(
             text,
             "HARD: {hs:.1} ({}/{} solved) - the tasks marked `hard = true`",
-            m.hard_solved, hard_tasks
+            hard_solved, hard_tasks
         );
     }
     if !m.rules_gated.is_empty() {
@@ -638,9 +764,9 @@ pub fn evaluate(root: &Path, o: &Opts) -> (i32, String) {
             "exit": if solved == specs.len() { 0 } else { 1 },
         });
         let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, serde_json::to_string_pretty(&doc).unwrap() + "\n").is_ok() {
-            let _ = fs::rename(&tmp, path);
-        }
+        let _ = tmp;
+        let text = serde_json::to_string_pretty(&doc).unwrap() + "\n";
+        let _ = crate::run::safe_write(path, text.as_bytes());
     }
     let _ = fs::remove_dir_all(&scratch);
     let code = if solved == specs.len() { 0 } else { 1 };

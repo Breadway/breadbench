@@ -19,19 +19,33 @@ pub fn audit_link(cuda: bool, directives: &[String], needed: &[String]) -> Resul
     if !cuda {
         return Ok(());
     }
-    let no = directives
-        .iter()
-        .position(|s| s == "cargo:rustc-link-arg=-Wl,--no-as-needed");
-    let lib = directives
-        .iter()
-        .position(|s| s == "cargo:rustc-link-arg=-ltorch_cuda");
-    let yes = directives
-        .iter()
-        .position(|s| s == "cargo:rustc-link-arg=-Wl,--as-needed");
-    let (Some(no), Some(lib), Some(yes)) = (no, lib, yes) else {
+    // The effective linker state, not the first occurrence of each flag: a
+    // later --as-needed can turn an ordered link into an as-needed one.
+    let mut no_as_needed = false;
+    let (mut saw_no, mut saw_yes, mut saw_link) = (false, false, false);
+    for d in directives {
+        match d.as_str() {
+            "cargo:rustc-link-arg=-Wl,--no-as-needed" => {
+                no_as_needed = true;
+                saw_no = true;
+            }
+            "cargo:rustc-link-arg=-Wl,--as-needed" => {
+                no_as_needed = false;
+                saw_yes = true;
+            }
+            "cargo:rustc-link-arg=-ltorch_cuda" => {
+                if !no_as_needed {
+                    return Err(AuditError::WrongCudaLinkOrder);
+                }
+                saw_link = true;
+            }
+            _ => {}
+        }
+    }
+    if !saw_link || !saw_no || !saw_yes {
         return Err(AuditError::MissingCudaLink);
-    };
-    if !(no < lib && lib < yes) {
+    }
+    if no_as_needed {
         return Err(AuditError::WrongCudaLinkOrder);
     }
     for expected in [
@@ -40,7 +54,12 @@ pub fn audit_link(cuda: bool, directives: &[String], needed: &[String]) -> Resul
         "libcudart.so",
         "libcudnn.so",
     ] {
-        if !needed.iter().any(|actual| actual.starts_with(expected)) {
+        // Versioned names (`libtorch_cuda.so.12`) are fine; a lookalike like
+        // `libtorch_cuda.soevil` is not.
+        let present = needed
+            .iter()
+            .any(|a| a == expected || a.starts_with(&format!("{expected}.")));
+        if !present {
             return Err(AuditError::MissingDynamicLibrary(
                 expected.trim_end_matches(".so").into(),
             ));

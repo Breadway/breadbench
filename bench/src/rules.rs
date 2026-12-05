@@ -40,7 +40,10 @@ pub fn strip_rust(src: &str) -> String {
                     i += 1;
                 }
             }
-        } else if c == 'r' && (n == '"' || n == '#') && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_')) {
+        } else if c == 'r'
+            && (n == '"' || n == '#')
+            && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_'))
+        {
             // raw string: r"..", r#".."#
             let mut j = i + 1;
             let mut hashes = 0;
@@ -112,13 +115,26 @@ pub fn strip_rust(src: &str) -> String {
 }
 
 const GLOBAL: &[(&str, &str)] = &[
-    (r"\bstd::(fs|env|process|net|os)\b|\bcore::arch\b|\bstd::arch\b", "std::fs/env/process/net/os or arch intrinsics"),
+    (
+        r"\bstd\s*::\s*(fs|env|process|net|os)\b|\b(?:core|std)\s*::\s*arch\b",
+        "std::fs/env/process/net/os or arch intrinsics",
+    ),
+    (
+        r"\buse\s+std\s*::\s*\{[^}]*\b(fs|env|process|net|os)\b",
+        "std::fs/env/process/net/os via a use group",
+    ),
     (r"\b(include|include_str|include_bytes)!\s*\(", "include!"),
     (r"#\s*!?\s*\[\s*path\b", "#[path]"),
-    (r"\bextern\s+(crate|\x22C\x22)|#\s*\[\s*link", "extern crate / extern C / #[link]"),
+    (
+        r"\bextern\s+(crate|\x22C\x22)|#\s*\[\s*link",
+        "extern crate / extern C / #[link]",
+    ),
     (r"\b(asm|global_asm)!\s*\(|\bllvm_asm\b", "inline asm"),
-    (r"\b(std|core)::intrinsics\b", "intrinsics"),
-    (r"\bmacro_rules!\s*\w+\s*\{[^}]*(std::fs|include!)", "macro smuggling"),
+    (r"\b(std|core)\s*::\s*intrinsics\b", "intrinsics"),
+    (
+        r"\bmacro_rules!\s*\w+\s*\{[^}]*(std\s*::|include!)",
+        "macro smuggling",
+    ),
 ];
 
 /// A pattern that names one of `allow_unsafe`-gated features or unresolved stubs.
@@ -146,17 +162,35 @@ fn rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 pub fn scan(tasks: &[TaskRules]) -> Findings {
-    let global: Vec<(Regex, &str)> = GLOBAL.iter().map(|(p, d)| (Regex::new(p).unwrap(), *d)).collect();
+    let global: Vec<(Regex, &str)> = GLOBAL
+        .iter()
+        .map(|(p, d)| (Regex::new(p).unwrap(), *d))
+        .collect();
     let unsafe_re = Regex::new(r"\bunsafe\b").unwrap();
     let allow_re = Regex::new(r"#\s*!?\s*\[\s*allow\s*\(([^)]*)\)").unwrap();
     let mut by_task: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for t in tasks {
-        let extra: Vec<Regex> = t.forbid.iter().filter_map(|p| Regex::new(p).ok()).collect();
+        let mut extra: Vec<Regex> = Vec::new();
+        let mut bad: Vec<String> = Vec::new();
+        for p in &t.forbid {
+            match Regex::new(p) {
+                Ok(re) => extra.push(re),
+                // A pattern that does not compile silently protects nothing.
+                Err(_) => bad.push(format!("invalid forbid pattern {p:?}")),
+            }
+        }
         let mut files = Vec::new();
         rs_files(&t.dir.join("src"), &mut files);
         let mut hits: Vec<String> = Vec::new();
+        // The stripped code loses the ABI string, so `extern "C"` and
+        // `#[link]` are checked on the raw source too.
+        let raw_link = Regex::new(r#"extern\s+"C"|#\s*\[\s*link"#).unwrap();
         for f in files {
-            let code = strip_rust(&fs::read_to_string(&f).unwrap_or_default());
+            let raw = fs::read_to_string(&f).unwrap_or_default();
+            let code = strip_rust(&raw);
+            if raw_link.is_match(&raw) {
+                hits.push("extern \"C\" / #[link]".into());
+            }
             for (re, what) in &global {
                 if re.is_match(&code) {
                     hits.push((*what).to_string());
@@ -165,20 +199,53 @@ pub fn scan(tasks: &[TaskRules]) -> Findings {
             if !t.allow_unsafe && unsafe_re.is_match(&code) {
                 hits.push("unsafe".into());
             }
+            // `use std::fs as f; f::read(..)` and `use std as s; s::fs::..`
+            // keep the literal path out of the source, so the alias is
+            // resolved here instead.
+            let mod_alias =
+                Regex::new(r"\buse\s+std\s*::\s*(fs|env|process|net|os)\s+as\s+([A-Za-z_]\w*)")
+                    .unwrap();
+            for c in mod_alias.captures_iter(&code) {
+                let alias = &c[2];
+                let re = Regex::new(&format!(r"\b{}\s*::", regex::escape(alias))).unwrap();
+                if re.is_match(&code) {
+                    hits.push(format!("std::{} aliased as {alias}", &c[1]));
+                }
+            }
+            let std_alias = Regex::new(r"\buse\s+std\s+as\s+([A-Za-z_]\w*)").unwrap();
+            for c in std_alias.captures_iter(&code) {
+                let alias = &c[1];
+                let re = Regex::new(&format!(
+                    r"\b{}\s*::\s*(fs|env|process|net|os)\b",
+                    regex::escape(alias)
+                ))
+                .unwrap();
+                if re.is_match(&code) {
+                    hits.push(format!("std aliased as {alias}"));
+                }
+            }
             for re in &extra {
                 for m in re.find_iter(&code) {
-                    hits.push(m.as_str().trim_matches(|c: char| c == '(' || c.is_whitespace()).to_string());
+                    hits.push(
+                        m.as_str()
+                            .trim_matches(|c: char| c == '(' || c.is_whitespace())
+                            .to_string(),
+                    );
                 }
             }
             for c in allow_re.captures_iter(&code) {
                 let inner = &c[1];
-                if !inner.split(',').all(|a| a.trim().starts_with("clippy::") || a.trim() == "dead_code") {
+                if !inner
+                    .split(',')
+                    .all(|a| a.trim().starts_with("clippy::") || a.trim() == "dead_code")
+                {
                     hits.push(format!("#[allow({})]", inner.trim()));
                 }
             }
         }
         hits.sort();
         hits.dedup();
+        hits.extend(bad);
         if !hits.is_empty() {
             by_task.insert(t.name.clone(), hits);
         }
@@ -194,7 +261,11 @@ impl Findings {
         if self.clean() {
             "clean".into()
         } else {
-            let v: Vec<String> = self.by_task.iter().map(|(t, h)| format!("{t}: {}", h.join(", "))).collect();
+            let v: Vec<String> = self
+                .by_task
+                .iter()
+                .map(|(t, h)| format!("{t}: {}", h.join(", ")))
+                .collect();
             format!("VIOLATION ({})", v.join("; "))
         }
     }
@@ -205,11 +276,23 @@ impl Findings {
 pub fn task_rules(name: &str, code_dir: &Path, toml_dir: &Path) -> TaskRules {
     let text = fs::read_to_string(toml_dir.join("task.toml")).unwrap_or_default();
     let v: toml::Table = toml::from_str(&text).unwrap_or_default();
-    let allow_unsafe = v.get("allow_unsafe").and_then(|b| b.as_bool()).unwrap_or(false);
+    let allow_unsafe = v
+        .get("allow_unsafe")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
     let forbid = v
         .get("forbid")
         .and_then(|a| a.as_array())
-        .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
-    TaskRules { name: name.to_string(), dir: code_dir.to_path_buf(), allow_unsafe, forbid }
+    TaskRules {
+        name: name.to_string(),
+        dir: code_dir.to_path_buf(),
+        allow_unsafe,
+        forbid,
+    }
 }

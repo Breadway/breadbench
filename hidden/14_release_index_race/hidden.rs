@@ -1,15 +1,10 @@
 use bench_util::{check, check_eq, section};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Barrier,
-};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use t14_release_index_race::*;
 fn main() {
-    bench_util::budget(422);
-    section(
-        "competing publishers cannot interleave shared track outputs",
-        400,
+    bench_util::budget(622);
+    section("competing publishers cannot interleave shared track outputs", 600,
         20,
         || {
             for round in 0..100 {
@@ -17,27 +12,32 @@ fn main() {
                 p.publish("dev", None, "base", &["base-index"], false)
                     .unwrap();
                 let barrier = Arc::new(Barrier::new(2));
-                let wins = Arc::new(AtomicUsize::new(0));
+                let results = Arc::new(Mutex::new(Vec::new()));
                 let workers = (0..2)
                     .map(|n| {
                         let p = p.clone();
                         let b = barrier.clone();
-                        let w = wins.clone();
+                        let out = results.clone();
                         thread::spawn(move || {
                             let rev = if n == 0 { "alpha" } else { "beta" };
                             b.wait();
-                            if p.publish("dev", Some("base"), rev, &[rev, "manifest"], false)
-                                .is_ok()
-                            {
-                                w.fetch_add(1, Ordering::SeqCst);
-                            }
+                            let r = p.publish("dev", Some("base"), rev, &[rev, "manifest"], false);
+                            out.lock().unwrap().push(r);
                         })
                     })
                     .collect::<Vec<_>>();
                 for worker in workers {
                     worker.join().unwrap();
                 }
-                check_eq!(wins.load(Ordering::SeqCst), 1);
+                let results = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
+                check_eq!(results.len(), 2);
+                check_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+                // The loser is not merely unsuccessful: it lost a race and
+                // must say so.
+                check!(
+                    results.iter().any(|r| *r == Err(PublishError::StaleBase)),
+                    "{results:?}"
+                );
                 let latest = p.latest("dev").unwrap();
                 check!(latest == "alpha" || latest == "beta");
                 check_eq!(p.generation("dev"), 2);
@@ -49,9 +49,7 @@ fn main() {
             }
         },
     );
-    section(
-        "track isolation and immutable revision history",
-        22,
+    section("track isolation and immutable revision history", 22,
         20,
         || {
             let p = Publisher::new();

@@ -41,7 +41,7 @@ fn permutations(n: usize) -> Vec<Vec<usize>> {
 }
 
 fn main() {
-    bench_util::budget(681);
+    bench_util::budget(1547);
     section("exhaustive pattern matching against the grammar", 406,
         30,
         || {
@@ -83,7 +83,7 @@ fn main() {
             }
         },
     );
-    section("replay window boundaries and gaps", 16, 20, || {
+    section("replay window boundaries and gaps", 18, 20, || {
         let mut bus = Bus::new(3);
         for i in 1..=5u8 {
             check_eq!(bus.publish("a.b", &[i]).unwrap().0, i as u64);
@@ -110,21 +110,52 @@ fn main() {
         check_eq!(tiny.replay_since(0), Err(ReplayError::Gap { oldest: 2 }));
         check_eq!(tiny.replay_since(1).unwrap().len(), 1);
         check_eq!(tiny.replay_since(2).unwrap().len(), 0);
+        // Documented: capacity 0 retains nothing, so replay is empty rather
+        // than a gap it cannot name.
+        let mut none = Bus::new(0);
+        none.publish("a.b", b"1").unwrap();
+        check_eq!(none.retained(), 0);
+        check_eq!(none.replay_since(0), Ok(Vec::new()));
     });
-    section("every removal order leaves its survivors intact", 240,
+    section("every removal order leaves its survivors intact", 1104,
         30,
         || {
             let patterns = ["a.#", "a.+.c", "a.b.c", "#"];
             for order in permutations(patterns.len()) {
-                let mut bus = Bus::new(16);
+                let mut bus = Bus::new(64);
                 let ids: Vec<u64> = patterns.iter().map(|p| bus.subscribe(p).unwrap()).collect();
                 check_eq!(ids, vec![1, 2, 3, 4]);
-                let mut remaining = patterns.len();
+                let mut alive = vec![true; patterns.len()];
                 for &pick in &order {
                     check!(bus.unsubscribe(ids[pick]));
-                    remaining -= 1;
-                    let (_, deliveries) = bus.publish("a.b.c", b"x").unwrap();
-                    check_eq!(deliveries.len(), remaining);
+                    alive[pick] = false;
+                    // Discriminating topics, not one that matches everything:
+                    // the surviving set, its identity and its order are all
+                    // checked against the independent matcher.
+                    for topic in ["a.b.c", "a.x.c", "a.b.d", "z.z", "a"] {
+                        let expected: Vec<u64> = ids
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| alive[*i] && oracle(patterns[*i], topic))
+                            .map(|(_, id)| *id)
+                            .collect();
+                        let (_, deliveries) = bus.publish(topic, b"x").unwrap();
+                        check_eq!(
+                            deliveries
+                                .iter()
+                                .map(|d| d.subscription)
+                                .collect::<Vec<_>>(),
+                            expected,
+                            "topic {topic}"
+                        );
+                        check_eq!(
+                            deliveries
+                                .iter()
+                                .map(|d| d.topic.as_str())
+                                .collect::<Vec<_>>(),
+                            vec![topic; expected.len()]
+                        );
+                    }
                 }
                 check_eq!(bus.active(), 0);
             }

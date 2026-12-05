@@ -1,8 +1,8 @@
 title = "Bounded daemon worker supervision"
 crate = "t08_worker_supervisor"
-budget = 16
-hidden_budget = 521
+budget = 18
+hidden_budget = 523
 hard = true
 timeout = 120
 allow_unsafe = false
-forbid = ['\\b(mpsc|crossbeam|rayon|threadpool)\\b']
+forbid = ['\b(mpsc|crossbeam|rayon|threadpool)\b']

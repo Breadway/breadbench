@@ -12,7 +12,10 @@ pub fn find_root() -> PathBuf {
         return PathBuf::from(p);
     }
     // bench/ lives directly under the project root.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().expect("project root")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .expect("project root")
 }
 
 pub const WORKSPACE_MANIFEST: &str = "[workspace]\nresolver = \"3\"\nmembers = [\"bench_util\", \"bench_core\", \"runtests\", \"tasks/*\"]\n\n[profile.release]\nopt-level = 2\ndebug-assertions = true\noverflow-checks = true\n\n[profile.dev]\nopt-level = 1\n";
@@ -21,9 +24,9 @@ fn skipped(name: &str) -> bool {
     matches!(name, "target" | ".git" | ".bench" | "Cargo.lock")
 }
 
-/// Recursive copy that skips build output and VCS state. Symlinks are followed
-/// only if they point at a regular file inside `src_root`, so a run directory
-/// cannot smuggle in something from elsewhere.
+/// Recursive copy that skips build output and VCS state. Symlinks are never
+/// followed: a run directory must not be able to smuggle in something from
+/// elsewhere, so anything that is not a regular file or directory is skipped.
 pub fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for e in fs::read_dir(src)? {
@@ -99,7 +102,9 @@ pub fn stage(root: &Path, dest: &Path, src: Src, hidden: bool) -> io::Result<Vec
                 fs::create_dir_all(to.join("tests"))?;
                 fs::copy(&h, to.join("tests").join("hidden.rs"))?;
                 let mut m = fs::read_to_string(to.join("Cargo.toml"))?;
-                m.push_str("\n[[test]]\nname = \"hidden\"\npath = \"tests/hidden.rs\"\nharness = false\n");
+                m.push_str(
+                    "\n[[test]]\nname = \"hidden\"\npath = \"tests/hidden.rs\"\nharness = false\n",
+                );
                 fs::write(to.join("Cargo.toml"), m)?;
             }
         }
@@ -120,17 +125,20 @@ fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 fn collect_contract_files(root: &Path, dir: &Path, files: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         if file_type.is_dir() {
             collect_contract_files(root, &path, files);
-        } else if file_type.is_file()
-            && (path.extension().is_some_and(|ext| ext == "rs")
-                || path.file_name().is_some_and(|name| name == "Cargo.toml"))
-        {
-            if let Ok(rel) = path.strip_prefix(root) {
+        } else if file_type.is_file() {
+            let keep = path.extension().is_some_and(|ext| ext == "rs")
+                || path.file_name().is_some_and(|name| name == "Cargo.toml");
+            if keep && let Ok(rel) = path.strip_prefix(root) {
                 files.push(rel.to_string_lossy().into_owned());
             }
         }
@@ -169,9 +177,17 @@ pub fn harness_digest(root: &Path) -> String {
                 files.push(rel);
             }
         }
-        collect_contract_files(root, &root.join("tasks").join(&name).join("tests"), &mut files);
+        collect_contract_files(
+            root,
+            &root.join("tasks").join(&name).join("tests"),
+            &mut files,
+        );
         if s.kind != bench_core::Kind::Implement {
-            collect_contract_files(root, &root.join("tasks").join(&name).join("src"), &mut files);
+            collect_contract_files(
+                root,
+                &root.join("tasks").join(&name).join("src"),
+                &mut files,
+            );
         }
     }
     collect_contract_files(root, &root.join("hidden"), &mut files);
@@ -199,14 +215,29 @@ pub fn harness_digest(root: &Path) -> String {
 pub fn provider_bases() -> BTreeMap<String, String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let mut bases = BTreeMap::new();
-    for cand in [".config/opencode/opencode.json", ".config/opencode/opencode.jsonc", ".config/opencode/config.json"] {
+    for cand in [
+        ".config/opencode/opencode.json",
+        ".config/opencode/opencode.jsonc",
+        ".config/opencode/config.json",
+    ] {
         let path = PathBuf::from(&home).join(cand);
-        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
         let text = strip_jsonc(&text);
-        let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-        for (name, val) in cfg["provider"].as_object().into_iter().flatten() {
-            let opts = &val["options"];
-            let base = opts["baseURL"].as_str().or_else(|| opts["baseUrl"].as_str());
+        let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        for (name, val) in cfg["providers"]
+            .as_object()
+            .or_else(|| cfg["provider"].as_object())
+            .into_iter()
+            .flatten()
+        {
+            let opts = if val["options"].is_object() { &val["options"] } else { &val["settings"] };
+            let base = opts["baseURL"]
+                .as_str()
+                .or_else(|| opts["baseUrl"].as_str());
             if let Some(b) = base {
                 bases.insert(name.clone(), b.trim_end_matches('/').to_string());
             }
@@ -216,7 +247,7 @@ pub fn provider_bases() -> BTreeMap<String, String> {
 }
 
 /// `//` comments are legal in a `.jsonc` config and the harness ships them.
-fn strip_jsonc(text: &str) -> String {
+pub fn strip_jsonc(text: &str) -> String {
     text.lines()
         .map(|l| match l.find("//") {
             Some(i) if !l[..i].contains('"') => &l[..i],
@@ -228,7 +259,10 @@ fn strip_jsonc(text: &str) -> String {
 
 /// A unique scratch directory under the system temp dir.
 pub fn scratch(tag: &str) -> PathBuf {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let d = std::env::temp_dir().join(format!("bench-{tag}-{}-{t}", std::process::id()));
     let _ = fs::create_dir_all(&d);
     d

@@ -1,0 +1,7 @@
+title = "Multi-module worker pool: repair the build and the scheduler"
+crate = "t18_pool_runtime"
+budget = 20
+hidden_budget = 4632
+kind = "compile"
+allow_unsafe = false
+forbid = ['\bunsafe\b']

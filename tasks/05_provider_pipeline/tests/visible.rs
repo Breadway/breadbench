@@ -2,10 +2,8 @@ use bench_util::{check, check_eq, section};
 use t05_provider_pipeline::*;
 
 fn main() {
-    bench_util::budget(17);
-    section(
-        "provider truth, shape cache and padded output",
-        17,
+    bench_util::budget(19);
+    section("provider truth, shape cache and padded output", 19,
         10,
         || {
             let states = [
@@ -62,6 +60,33 @@ fn main() {
             check_eq!(
                 choice.fallback_reason.as_deref(),
                 Some("Migraphx provider is unavailable")
+            );
+            // A diagnostic wins over the generic phrase, even when the
+            // provider is unavailable rather than merely unregistered.
+            let with_detail = [ProviderState {
+                backend: Backend::Migraphx,
+                available: false,
+                registered: false,
+                detail: "driver crashed".into(),
+            }];
+            check_eq!(
+                choose_backend(Backend::Migraphx, &with_detail)
+                    .fallback_reason
+                    .as_deref(),
+                Some("driver crashed")
+            );
+            // Available but not registered, with no detail: still "unavailable".
+            let not_registered = [ProviderState {
+                backend: Backend::Cuda,
+                available: true,
+                registered: false,
+                detail: String::new(),
+            }];
+            check_eq!(
+                choose_backend(Backend::Cuda, &not_registered)
+                    .fallback_reason
+                    .as_deref(),
+                Some("Cuda provider is unavailable")
             );
 
             let mut cache = ShapeCache::default();

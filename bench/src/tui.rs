@@ -1190,9 +1190,20 @@ impl App {
                         state.get("status").map(String::as_str),
                         Some("complete" | "timeout" | "stalled" | "agent-error")
                     );
+                    let pid: u32 = state
+                        .get("pid")
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(0);
+                    let updated: u64 = state
+                        .get("updated")
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(0);
+                    let alive = pid != 0 && Path::new(&format!("/proc/{pid}")).exists();
+                    let stale = updated == 0 || now().saturating_sub(updated) > 30;
                     if crate::watch::json(&dir.join("result.json")).is_some()
                         || over
                         || !dir.is_dir()
+                        || (!alive && stale)
                     {
                         let status = if crate::watch::json(&dir.join("result.json")).is_some() {
                             "done"
@@ -1394,6 +1405,18 @@ impl App {
         argv.push(dir.to_string_lossy().into_owned());
         argv.push("--json".into());
         argv.push(dir.join("result.json").to_string_lossy().into_owned());
+        // A re-score must not erase what produced the run: carry the original
+        // metadata through, the same way the first score recorded it.
+        if let Some(doc) = crate::watch::json(&dir.join("result.json"))
+            && let Some(meta) = doc["meta"].as_object()
+        {
+            for (k, v) in meta {
+                if let Some(v) = v.as_str() {
+                    argv.push("--meta".into());
+                    argv.push(format!("{k}={v}"));
+                }
+            }
+        }
         match spawn_detached(&argv, &self.project, &log) {
             Ok(child) => {
                 self.jobs.push(Job {
