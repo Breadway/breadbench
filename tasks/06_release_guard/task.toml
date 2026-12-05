@@ -4,4 +4,4 @@ budget = 17
 hidden_budget = 76
 hard = true
 allow_unsafe = false
-forbid = ['\\bunsafe\\b']
+forbid = ['\bunsafe\b']

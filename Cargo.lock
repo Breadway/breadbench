@@ -422,6 +422,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "t18_pool_runtime"
+version = "0.1.0"
+dependencies = [
+ "bench_util",
+]
+
+[[package]]
+name = "t19_hyprctl_dispatch"
+version = "0.1.0"
+dependencies = [
+ "bench_util",
+]
+
+[[package]]
+name = "t20_delivery_workflow"
+version = "0.1.0"
+dependencies = [
+ "bench_util",
+]
+
+[[package]]
+name = "t21_infra_incident"
+version = "0.1.0"
+dependencies = [
+ "bench_util",
+]
+
+[[package]]
+name = "t22_training_loop"
+version = "0.1.0"
+dependencies = [
+ "bench_util",
+]
+
+[[package]]
 name = "toml"
 version = "0.9.12+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

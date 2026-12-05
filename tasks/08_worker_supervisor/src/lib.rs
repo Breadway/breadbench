@@ -28,6 +28,10 @@ impl<T> BlockingQueue<T> {
     pub fn pop(&self) -> Option<T> {
         todo!()
     }
+    /// How many producers and consumers are parked waiting on the queue.
+    pub fn waiting(&self) -> (usize, usize) {
+        todo!()
+    }
     pub fn shutdown(&self) {
         todo!()
     }

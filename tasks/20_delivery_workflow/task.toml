@@ -1,0 +1,6 @@
+title = "Delivery workflow: branches, issue states, exact-head merge"
+crate = "t20_delivery_workflow"
+budget = 32
+hidden_budget = 2476
+allow_unsafe = false
+forbid = ['\bunsafe\b']

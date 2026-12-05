@@ -33,19 +33,31 @@ pub struct Output {
     input: Vec<f32>,
     graph: bool,
     consumed: bool,
+    /// The engine that created this graph, so another engine cannot consume
+    /// (and decrement) it.
+    engine: u64,
 }
 impl Output {
     pub fn value(&self) -> f32 {
         self.value
     }
 }
-#[derive(Default)]
 pub struct Engine {
     graphs: usize,
+    id: u64,
+}
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 impl Engine {
     pub fn new() -> Self {
-        Self::default()
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            graphs: 0,
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        }
     }
     pub fn retained_graphs(&self) -> usize {
         self.graphs
@@ -57,27 +69,38 @@ impl Engine {
         }
         Output {
             value: input.iter().zip(&p.values).map(|(a, b)| a * b).sum(),
-            input: input.to_vec(),
+            // A frozen forward is the non-autodiff path: it retains nothing.
+            input: if graph { input.to_vec() } else { Vec::new() },
             graph,
-            consumed: false,
+            consumed: !graph,
+            engine: self.id,
         }
     }
     pub fn forward_eval(&self, input: &[f32], p: &Parameter) -> Output {
         Output {
             value: input.iter().zip(&p.values).map(|(a, b)| a * b).sum(),
-            input: input.to_vec(),
+            input: Vec::new(),
             graph: false,
             consumed: true,
+            engine: self.id,
         }
     }
     pub fn backward(&mut self, out: &mut Output, p: &mut Parameter, lr: f32) -> bool {
-        if !out.graph || out.consumed || !p.tracked || out.input.len() != p.values.len() {
+        if out.engine != self.id
+            || !out.graph
+            || out.consumed
+            || !p.tracked
+            || out.input.len() != p.values.len()
+        {
             return false;
         }
         for (w, x) in p.values.iter_mut().zip(&out.input) {
             *w -= lr * x;
         }
         out.consumed = true;
+        // The graph and its saved input are released, not only uncounted.
+        out.graph = false;
+        out.input = Vec::new();
         self.graphs = self.graphs.saturating_sub(1);
         true
     }

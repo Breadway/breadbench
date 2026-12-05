@@ -13,7 +13,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::run::now;
 
@@ -46,6 +46,14 @@ struct Row {
     hidden_suite: Option<bool>,
     /// Generated tokens from `--meta`, for the score-per-1k-tokens column.
     gen_tokens: Option<u64>,
+    /// The seeds the score was measured over (`1,2,3`); two runs are only
+    /// comparable when they used the same set.
+    seeds: Option<String>,
+    /// What actually produced the run (model + agent version + backend), so a
+    /// silent model update cannot be averaged in with the old one.
+    fingerprint: Option<String>,
+    /// The agent's own ending: `complete`, `timeout`, `stalled`, `agent-error`.
+    agent_status: Option<String>,
     /// Seconds since the result was written, used only for `--sort recent`.
     age: u64,
     /// Why an unscored run has no result: still running, orphaned, untouched.
@@ -72,11 +80,18 @@ fn read_row(dir: &Path, name: &str) -> Option<Row> {
     let path = dir.join("result.json");
     let doc: Value = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
     let headline = doc.get("headline")?;
-    let model = string_meta(&doc, "model").filter(|m| !m.is_empty()).unwrap_or_else(|| name.to_string());
+    let model = string_meta(&doc, "model")
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| name.to_string());
     let solved = headline.get("solved").and_then(Value::as_u64).unwrap_or(0) as usize;
     let tasks = headline.get("tasks").and_then(Value::as_u64).unwrap_or(0) as usize;
     let score = headline.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-    let age = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(0);
+    let age = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     Some(Row {
         run: name.to_string(),
         model,
@@ -88,9 +103,20 @@ fn read_row(dir: &Path, name: &str) -> Option<Row> {
         elapsed: string_meta(&doc, "elapsed"),
         seed: doc.get("seed").and_then(Value::as_u64),
         complete: doc.get("exit").and_then(Value::as_i64).map(|e| e == 0),
-        harness: doc.get("harness").and_then(Value::as_str).map(str::to_string),
+        harness: doc
+            .get("harness")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         hidden_suite: doc.get("hidden_suite").and_then(Value::as_bool),
         gen_tokens: int_meta(&doc, "gen_tokens").or_else(|| int_meta(&doc, "tokens")),
+        seeds: doc.get("seeds").and_then(Value::as_array).map(|a| {
+            let mut v: Vec<u64> = a.iter().filter_map(Value::as_u64).collect();
+            v.sort_unstable();
+            v.dedup();
+            v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+        }),
+        fingerprint: string_meta(&doc, "fingerprint"),
+        agent_status: string_meta(&doc, "status"),
         age,
         note: None,
     })
@@ -157,6 +183,11 @@ fn status(r: &Row) -> String {
     if r.hidden_suite == Some(false) {
         s.push_str(" (no hidden)");
     }
+    if let Some(agent) = &r.agent_status
+        && matches!(agent.as_str(), "timeout" | "stalled" | "agent-error")
+    {
+        s.push_str(&format!(" (agent {agent})"));
+    }
     s
 }
 
@@ -168,10 +199,28 @@ fn per_1k(r: &Row) -> Option<f64> {
     }
 }
 
-/// Runs may only be averaged when these match; the digest is what stops an
-/// edited test or a `--no-hidden` score from being folded in.
+/// Runs may only be averaged when these match; the full digest is what stops
+/// an edited test or a `--no-hidden` score from being folded in, and the seed
+/// set and model fingerprint keep different samples of different things apart.
 fn group_key(r: &Row) -> String {
-    format!("{}|{}|{}", r.model, harness(r), r.hidden_suite.unwrap_or(true))
+    format!(
+        "{}|{}|{}|{}|{}",
+        r.model,
+        r.harness.as_deref().unwrap_or("?"),
+        r.hidden_suite.unwrap_or(true),
+        r.seeds.as_deref().unwrap_or("-"),
+        r.fingerprint.as_deref().unwrap_or("-")
+    )
+}
+
+/// One definition of "this row is a measurement", shared by the terminal
+/// repeats block and the JSON summary so they can never disagree.
+fn measurable(r: &Row) -> bool {
+    r.tasks > 0
+        && !matches!(
+            r.agent_status.as_deref(),
+            Some("timeout" | "stalled" | "agent-error")
+        )
 }
 
 pub fn run(o: &Opts) -> i32 {
@@ -194,7 +243,10 @@ pub fn run(o: &Opts) -> i32 {
         }
     }
     unscored.sort();
-    let orphans = unscored.iter().filter(|(_, note)| note == "ORPHANED").count();
+    let orphans = unscored
+        .iter()
+        .filter(|(_, note)| note == "ORPHANED")
+        .count();
     if o.all {
         for (name, note) in &unscored {
             rows.push(Row {
@@ -211,6 +263,9 @@ pub fn run(o: &Opts) -> i32 {
                 harness: None,
                 hidden_suite: None,
                 gen_tokens: None,
+                seeds: None,
+                fingerprint: None,
+                agent_status: None,
                 age: 0,
                 note: Some(note.clone()),
             });
@@ -218,7 +273,11 @@ pub fn run(o: &Opts) -> i32 {
     }
 
     match o.sort.as_str() {
-        "score" => rows.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)),
+        "score" => rows.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
         "tasks" => rows.sort_by_key(|r| std::cmp::Reverse(r.solved)),
         "model" => rows.sort_by(|a, b| a.model.cmp(&b.model)),
         "recent" => rows.sort_by_key(|r| r.age),
@@ -228,16 +287,27 @@ pub fn run(o: &Opts) -> i32 {
                 .partial_cmp(&per_1k(a).unwrap_or(f64::NEG_INFINITY))
                 .unwrap_or(std::cmp::Ordering::Equal)
         }),
-        _ => rows.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)),
+        _ => rows.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
     }
 
     if o.csv {
         println!("model,run,score,solved,tasks,harness,hidden_suite,integrity,rules,seed,elapsed,gen_tokens,score_per_1k_tokens,status");
+        let q = |s: String| {
+            if s.contains([',', '"', '\n']) {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s
+            }
+        };
         for r in &rows {
             println!(
                 "{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{}",
-                r.model,
-                r.run,
+                q(r.model.clone()),
+                q(r.run.clone()),
                 r.score,
                 r.solved,
                 r.tasks,
@@ -249,16 +319,27 @@ pub fn run(o: &Opts) -> i32 {
                 mark(r.integrity),
                 mark(r.rules),
                 r.seed.map(|s| s.to_string()).unwrap_or_default(),
-                r.elapsed.clone().unwrap_or_default(),
+                q(r.elapsed.clone().unwrap_or_default()),
                 r.gen_tokens.map(|t| t.to_string()).unwrap_or_default(),
                 per_1k(r).map(|v| format!("{v:.2}")).unwrap_or_default(),
-                status(r),
+                q(status(r)),
             );
         }
         return save(o, &rows);
     }
 
-    let head = ["MODEL", "RUN", "SCORE", "TASKS", "HARNESS", "INTEGRITY", "RULES", "SEED", "STATUS", "S/1KTOK"];
+    let head = [
+        "MODEL",
+        "RUN",
+        "SCORE",
+        "TASKS",
+        "HARNESS",
+        "INTEGRITY",
+        "RULES",
+        "SEED",
+        "STATUS",
+        "S/1KTOK",
+    ];
     println!(
         "{:<28} {:<20} {:>6} {:<6} {:<9} {:<10} {:<10} {:<6} {:<22} {:>8}",
         head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7], head[8], head[9]
@@ -279,7 +360,9 @@ pub fn run(o: &Opts) -> i32 {
             mark(r.rules),
             r.seed.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
             status(r),
-            per_1k(r).map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".into()),
+            per_1k(r)
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "-".into()),
         );
     }
     if rows.is_empty() {
@@ -287,30 +370,56 @@ pub fn run(o: &Opts) -> i32 {
     }
 
     // Repeat runs: mean, spread and how many were perfect, per comparable group.
-    let mut by_group: std::collections::BTreeMap<String, Vec<&Row>> = std::collections::BTreeMap::new();
+    let mut by_group: std::collections::BTreeMap<String, Vec<&Row>> =
+        std::collections::BTreeMap::new();
     for r in &rows {
-        if r.tasks > 0 {
+        if measurable(r) {
             by_group.entry(group_key(r)).or_default().push(r);
         }
     }
     let repeats: Vec<&Vec<&Row>> = by_group.values().filter(|v| v.len() > 1).collect();
     let mut split = false;
     for (_, same_model) in by_model(&rows) {
-        if same_model.len() > 1 && same_model.iter().map(|r| group_key(r)).collect::<std::collections::BTreeSet<_>>().len() > 1 {
+        if same_model.len() > 1
+            && same_model
+                .iter()
+                .map(|r| group_key(r))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1
+        {
             split = true;
         }
     }
     if o.repeats && !repeats.is_empty() {
         println!("\nREPEATS (one model, one harness digest, several scored runs)");
-        println!("{:<28} {:<9} {:>5} {:>7} {:>7} {:>7} {:>8}", "MODEL", "HARNESS", "RUNS", "MEAN", "MIN", "MAX", "PERFECT");
+        println!(
+            "{:<28} {:<9} {:>5} {:>7} {:>7} {:>7} {:>8}",
+            "MODEL", "HARNESS", "RUNS", "MEAN", "MIN", "MAX", "PERFECT"
+        );
         for runs in repeats {
             let n = runs.len() as f64;
             let mean = runs.iter().map(|r| r.score).sum::<f64>() / n;
             let min = runs.iter().map(|r| r.score).fold(f64::INFINITY, f64::min);
-            let max = runs.iter().map(|r| r.score).fold(f64::NEG_INFINITY, f64::max);
-            let perfect = runs.iter().filter(|r| r.tasks > 0 && r.solved == r.tasks).count();
-            let flags = if runs[0].hidden_suite == Some(false) { " (no hidden)" } else { "" };
-            println!("{:<28} {:<9} {:>5} {mean:>7.1} {min:>7.1} {max:>7.1} {perfect:>8}", runs[0].model, harness(runs[0]), runs.len());
+            let max = runs
+                .iter()
+                .map(|r| r.score)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let perfect = runs
+                .iter()
+                .filter(|r| r.tasks > 0 && r.solved == r.tasks)
+                .count();
+            let flags = if runs[0].hidden_suite == Some(false) {
+                " (no hidden)"
+            } else {
+                ""
+            };
+            println!(
+                "{:<28} {:<9} {:>5} {mean:>7.1} {min:>7.1} {max:>7.1} {perfect:>8}",
+                runs[0].model,
+                harness(runs[0]),
+                runs.len()
+            );
             if !flags.is_empty() {
                 println!("  note: {flags} runs are on a different scale");
             }
@@ -320,8 +429,17 @@ pub fn run(o: &Opts) -> i32 {
         println!("\n(runs of one model with a different harness digest or suite set are listed, never averaged together)");
     }
     if !unscored.is_empty() && !o.all {
-        let mut line = format!("\n{} run(s) with no result.json (use --all to list them): ", unscored.len());
-        line.push_str(&unscored.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", "));
+        let mut line = format!(
+            "\n{} run(s) with no result.json (use --all to list them): ",
+            unscored.len()
+        );
+        line.push_str(
+            &unscored
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
         println!("{line}");
     }
     if orphans > 0 {
@@ -343,9 +461,10 @@ fn by_model(rows: &[Row]) -> std::collections::BTreeMap<String, Vec<&Row>> {
 
 fn save(o: &Opts, rows: &[Row]) -> i32 {
     let Some(path) = &o.json else { return 0 };
-    let mut by_group: std::collections::BTreeMap<String, Vec<&Row>> = std::collections::BTreeMap::new();
+    let mut by_group: std::collections::BTreeMap<String, Vec<&Row>> =
+        std::collections::BTreeMap::new();
     for r in rows {
-        if r.tasks > 0 {
+        if measurable(r) {
             by_group.entry(group_key(r)).or_default().push(r);
         }
     }
@@ -373,6 +492,7 @@ fn save(o: &Opts, rows: &[Row]) -> i32 {
             "run": r.run, "model": r.model, "score": r.score, "solved": r.solved, "tasks": r.tasks,
             "integrity": r.integrity, "rules": r.rules, "seed": r.seed, "elapsed": r.elapsed,
             "harness": r.harness, "hidden_suite": r.hidden_suite, "gen_tokens": r.gen_tokens,
+            "seeds": r.seeds, "fingerprint": r.fingerprint, "agent_status": r.agent_status,
             "score_per_1k_tokens": per_1k(r), "note": r.note,
         })).collect::<Vec<_>>(),
         "models": models,

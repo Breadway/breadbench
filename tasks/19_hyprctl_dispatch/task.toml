@@ -1,0 +1,7 @@
+title = "hyprctl dispatch reports a refused command as success"
+crate = "t19_hyprctl_dispatch"
+budget = 22
+hidden_budget = 1073
+kind = "bugfix"
+allow_unsafe = false
+forbid = ['\bunsafe\b']

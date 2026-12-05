@@ -70,27 +70,35 @@ impl Decoder {
         if let Some(e) = &self.poisoned {
             return Err(e.clone());
         }
-        self.buf.extend_from_slice(bytes);
         let mut frames = Vec::new();
-        let mut off = 0usize;
+        let mut input = bytes;
         loop {
-            let avail = self.buf.len() - off;
             // Magic is rejected as soon as four bytes are known, without
             // waiting for the rest of the header.
-            if avail >= 4 && self.buf[off..off + 4] != MAGIC {
+            if self.buf.len() < 4 && !input.is_empty() {
+                let n = (4 - self.buf.len()).min(input.len());
+                self.buf.extend_from_slice(&input[..n]);
+                input = &input[n..];
+            }
+            if self.buf.len() >= 4 && self.buf[..4] != MAGIC {
                 return Err(self.fail(CodecError::BadMagic));
             }
-            if avail < HEADER_LEN {
-                break;
+            if self.buf.len() < HEADER_LEN {
+                if input.is_empty() {
+                    break;
+                }
+                let n = (HEADER_LEN - self.buf.len()).min(input.len());
+                self.buf.extend_from_slice(&input[..n]);
+                input = &input[n..];
+                continue;
             }
-            let h = &self.buf[off..off + HEADER_LEN];
-            let kind = h[4];
-            let flags = h[5];
+            let h = &self.buf[..HEADER_LEN];
             let reserved = u16::from_be_bytes([h[6], h[7]]);
             let len = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
             if reserved != 0 {
                 return Err(self.fail(CodecError::BadReserved(reserved)));
             }
+            // Checked before a single payload byte is buffered.
             if len as usize > self.max_payload {
                 return Err(self.fail(CodecError::TooLarge {
                     len,
@@ -98,17 +106,24 @@ impl Decoder {
                 }));
             }
             let total = HEADER_LEN + len as usize;
-            if self.buf.len() - off < total {
+            if self.buf.len() < total {
+                if input.is_empty() {
+                    break;
+                }
+                let n = (total - self.buf.len()).min(input.len());
+                self.buf.extend_from_slice(&input[..n]);
+                input = &input[n..];
+            }
+            if self.buf.len() < total {
                 break;
             }
+            let kind = self.buf[4];
+            let flags = self.buf[5];
             frames.push(Frame {
                 header: Header { kind, flags },
-                payload: self.buf[off + HEADER_LEN..off + total].to_vec(),
+                payload: self.buf[HEADER_LEN..total].to_vec(),
             });
-            off += total;
-        }
-        if off > 0 {
-            self.buf.drain(..off);
+            self.buf.drain(..total);
         }
         Ok(frames)
     }

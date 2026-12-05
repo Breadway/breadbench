@@ -1,34 +1,35 @@
 use bench_util::{check, check_eq, section};
 use std::num::NonZeroUsize;
 use std::sync::{
-    Arc,
     atomic::{AtomicUsize, Ordering},
-    mpsc,
+    mpsc, Arc,
 };
 use std::thread;
 use std::time::Duration;
 use t08_worker_supervisor::*;
 
 fn main() {
-    bench_util::budget(521);
-    section(
-        "backpressure, broadcast shutdown and concurrent submitters",
-        521,
+    bench_util::budget(523);
+    section("backpressure, broadcast shutdown and concurrent submitters", 523,
         20,
         || {
             let q = Arc::new(BlockingQueue::new(NonZeroUsize::new(1).unwrap()));
             check_eq!(q.capacity(), 1);
             check!(q.is_empty());
             q.push(7);
-            let (tx, rx) = mpsc::channel();
             let writer = {
                 let q = q.clone();
-                thread::spawn(move || {
-                    tx.send(()).unwrap();
-                    q.push(8);
-                })
+                thread::spawn(move || q.push(8))
             };
-            rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while q.waiting().0 != 1 && std::time::Instant::now() < deadline {
+                thread::yield_now();
+            }
+            check_eq!(
+                q.waiting(),
+                (1, 0),
+                "the producer is parked on a full queue"
+            );
             check_eq!(q.len(), 1);
             q.shutdown();
             writer.join().unwrap();
@@ -44,7 +45,11 @@ fn main() {
                     thread::spawn(move || tx.send(q.pop()).unwrap())
                 })
                 .collect::<Vec<_>>();
-            thread::sleep(Duration::from_millis(5));
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while q.waiting().1 != 2 && std::time::Instant::now() < deadline {
+                thread::yield_now();
+            }
+            check_eq!(q.waiting(), (0, 2), "both readers are parked");
             q.shutdown();
             check_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), None);
             check_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), None);

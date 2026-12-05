@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -113,6 +114,9 @@ pub struct Opts {
     pub file_limit: u64,
     pub proc_limit: u64,
     pub mem_limit: u64,
+    /// Confine the agent with bubblewrap: only the run directory is writable,
+    /// the real home and config are hidden, and opencode runs standalone.
+    pub sandbox: bool,
     pub no_hidden: bool,
     pub no_clippy: bool,
     pub quiet: bool,
@@ -128,7 +132,6 @@ struct Ctx<'a> {
     /// run's own provider when that is a local server.
     server: Option<String>,
     started: u64,
-    setsid: bool,
 }
 
 pub fn run(root: &Path, o: &Opts) -> i32 {
@@ -162,6 +165,12 @@ pub fn run(root: &Path, o: &Opts) -> i32 {
         eprintln!("run: --name and --model are both empty after sanitising");
         return 2;
     }
+    // `.` and `..` survive sanitising, and `run_dir.join("..")` is the parent
+    // of the run root: with --force that would delete it.
+    if base == "." || base == ".." || base.contains('/') {
+        eprintln!("run: --name and --model must sanitise to a plain directory name (got {base:?})");
+        return 2;
+    }
     if run_root == root {
         eprintln!("run: refusing to stage a run inside the project itself");
         return 2;
@@ -172,14 +181,13 @@ pub fn run(root: &Path, o: &Opts) -> i32 {
         eprintln!("           somewhere outside the project.");
     }
     let model = if o.model.trim().is_empty() { base.clone() } else { o.model.clone() };
-    let setsid = which("setsid");
     let repeats = o.repeat.max(1);
 
     let mut results: Vec<(String, i32, f64, usize, usize)> = Vec::new();
     for rep in 0..repeats {
         let run_name = if repeats == 1 { base.clone() } else { format!("{base}-r{}", rep + 1) };
         let run_dir = run_root.join(&run_name);
-        match one(root, o, &model, &run_name, &run_dir, &prompt, setsid) {
+        match one(root, o, &model, &run_name, &run_dir, &prompt) {
             Ok(Some((code, score, solved, tasks))) => results.push((run_name, code, score, solved, tasks)),
             Ok(None) => {} // dry run
             Err(code) => return code,
@@ -212,7 +220,6 @@ fn one(
     run_name: &str,
     run_dir: &Path,
     prompt: &str,
-    setsid: bool,
 ) -> Result<Option<(i32, f64, usize, usize)>, i32> {
     let prompt_file = run_dir.join(".agent_prompt.txt");
     let agent = match agent_command(o, model, run_dir, root, &prompt_file) {
@@ -222,7 +229,6 @@ fn one(
             return Err(2);
         }
     };
-
     // Live speeds come from the model server itself: an explicit `--server`, or
     // the base URL of this model's own provider when that is a local server.
     let server = o.server.clone().or_else(|| local_server(model));
@@ -236,6 +242,7 @@ fn one(
     println!("run dir  : {}", run_dir.display());
     println!("md policy: {}", o.md.name());
     println!("tokens   : {}", server.as_deref().unwrap_or("not sampled"));
+    println!("sandbox  : {}", if o.sandbox { "bwrap (run dir only, isolated opencode home)" } else { "off" });
     println!("limits   : {}", limit_line(o));
     println!("harness  : {}", project::harness_digest(root));
     if o.dry_run {
@@ -273,8 +280,39 @@ fn one(
         return Err(2);
     }
 
+    // The sandbox wraps the agent (all of its descendants), not the runner: the
+    // runner still has to read the project, stage the tree and score it. The
+    // model is reachable only through a Unix socket relay, so the sandboxed
+    // agent has no network route to anything else. This has to happen after
+    // staging, which may wipe an existing run directory.
+    let relay = if o.sandbox {
+        match provider_base(model, o.server.as_deref())
+            .map(|b| NetRelay::start(run_dir, &b))
+            .transpose()
+        {
+            Ok(r) => r.flatten(),
+            Err(e) => {
+                eprintln!("run: cannot set up the model relay: {e} (use --no-sandbox to run unsandboxed)");
+                return Err(2);
+            }
+        }
+    } else {
+        None
+    };
+    let agent = if o.sandbox {
+        match sandbox_setup(run_dir, model, relay.as_ref()) {
+            Ok(home) => sandbox_command(&agent, run_dir, &home, relay.as_ref(), model),
+            Err(e) => {
+                eprintln!("run: cannot set up the sandbox: {e} (use --no-sandbox to run unsandboxed)");
+                return Err(2);
+            }
+        }
+    } else {
+        agent
+    };
+
     // ------------------------------------------------------------- the agent
-    let ctx = Ctx { model, run_name, run_dir, o, server: server.clone(), started: now(), setsid };
+    let ctx = Ctx { model, run_name, run_dir, o, server: server.clone(), started: now() };
     let log_path = run_dir.join("agent.log");
     let (log_out, log_err) = match File::create(&log_path).and_then(|f| f.try_clone().map(|c| (f, c))) {
         Ok(pair) => pair,
@@ -284,7 +322,7 @@ fn one(
         }
     };
     let pid_file = run_dir.join(".bench").join("agent.pid");
-    let script = wrapper(&agent, setsid, &pid_file, &limit_script(o));
+    let script = wrapper(&agent, &pid_file, &limit_script(o));
     println!();
     println!(
         "== running agent (wall clock: {}, no-progress: {}, kill-after: {}s) ==",
@@ -299,6 +337,9 @@ fn one(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err))
+        // Its own process group: the agent and everything it starts can be
+        // signalled as one, without trusting a pid file the agent can write.
+        .process_group(0)
         .spawn()
     {
         Ok(c) => c,
@@ -315,6 +356,7 @@ fn one(
     let mut last_sig = signature(run_dir, 0);
     let mut last_change = Instant::now();
     let mut last_scrape = Instant::now();
+    let mut last_cpu = 0u64;
     let mut status = "complete";
     loop {
         if child.try_wait().ok().flatten().is_some() {
@@ -327,13 +369,13 @@ fn one(
             last_sig = sig;
             last_change = Instant::now();
         }
-        if let Some(sm) = sampler.as_mut()
-            && last_scrape.elapsed() >= TOKEN_POLL
-        {
-            last_scrape = Instant::now();
-            if let Some(s) = sm.sample() {
-                write_tps(run_dir, &s, start.elapsed().as_secs(), server.as_deref().unwrap_or(""));
-            }
+        // A model that is reading, thinking or running a tool may write
+        // nothing for a while. CPU burned by the agent's process tree is
+        // progress, so a working agent is not cut off for being quiet.
+        let cpu = tree_cpu(read_pid(&pid_file).unwrap_or(child.id()));
+        if cpu > last_cpu {
+            last_cpu = cpu;
+            last_change = Instant::now();
         }
         let _ = ctx.state("running", None, start.elapsed().as_secs(), None);
         if o.timeout > 0 && start.elapsed() >= Duration::from_secs(o.timeout) {
@@ -343,6 +385,19 @@ fn one(
         if o.stall > 0 && last_change.elapsed() >= Duration::from_secs(o.stall) {
             status = "stalled";
             break;
+        }
+        // Sample last, and only when the limits allow another second: a slow
+        // server read must not delay the cutoff decision.
+        if let Some(sm) = sampler.as_mut()
+            && last_scrape.elapsed() >= TOKEN_POLL
+        {
+            last_scrape = Instant::now();
+            if let Some(s) = sm.sample() {
+                if s.busy {
+                    last_change = Instant::now();
+                }
+                write_tps(run_dir, &s, start.elapsed().as_secs(), server.as_deref().unwrap_or(""));
+            }
         }
         std::thread::sleep(POLL);
     }
@@ -356,7 +411,7 @@ fn one(
         println!();
         println!(">> cutting off agent ({why}) after {}s", start.elapsed().as_secs());
         println!(">> terminating its process group");
-        let pid = read_pid(&pid_file).unwrap_or_else(|| child.id());
+        let pid = child.id();
         kill_group(pid, "TERM");
         let deadline = Instant::now() + Duration::from_secs(o.kill_after);
         let mut reaped = None;
@@ -396,6 +451,22 @@ fn one(
     println!(">> live progress from another shell: bench watch {}", run_dir.display());
     let _ = ctx.state("scoring", Some(agent_rc), elapsed, None);
     let mut meta = o.meta.clone();
+    let av = agent_version();
+    meta.push(("agent_version".into(), av.clone()));
+    meta.push((
+        "fingerprint".into(),
+        fingerprint(
+            model,
+            o.backend.name(),
+            &av,
+            server.as_deref().unwrap_or(""),
+            o.md.name(),
+            o.sandbox,
+            o.timeout,
+            o.stall,
+            o.agent.as_deref(),
+        ),
+    ));
     for (k, v) in [
         ("model", ctx.model.to_string()),
         ("backend", o.backend.name().to_string()),
@@ -405,6 +476,8 @@ fn one(
         ("elapsed", elapsed.to_string()),
         ("started", ctx.started.to_string()),
         ("speed", speed.clone()),
+        ("sandbox", if o.sandbox { "bwrap".to_string() } else { "off".to_string() }),
+        ("sandbox_net", if o.sandbox { "isolated".to_string() } else { "host".to_string() }),
     ] {
         meta.push((k.to_string(), v));
     }
@@ -413,6 +486,9 @@ fn one(
         meta.push(("gen_tokens".into(), s.made.to_string()));
         meta.push(("decode_tps".into(), format!("{:.2}", s.avg)));
         meta.push(("prefill_tps".into(), format!("{:.2}", s.pre_avg)));
+        // The server's counters are server-wide: another client on the same
+        // endpoint is included in these totals.
+        meta.push(("metrics_scope".into(), "server-wide counters".into()));
         if elapsed > 0 {
             meta.push(("tokens_per_s".into(), format!("{:.2}", (s.prompt + s.made) as f64 / elapsed as f64)));
         }
@@ -462,7 +538,7 @@ fn one(
     header.push_str(&format!("# rules     : {rules}\n"));
     header.push_str(&format!("# scored-at : {}\n", iso8601(now())));
     header.push('\n');
-    let _ = fs::write(run_dir.join("RESULT.txt"), format!("{header}{report}\n"));
+    let _ = safe_write(&run_dir.join("RESULT.txt"), format!("{header}{report}\n").as_bytes());
     print!("{}", terminal_report(&report));
     let _ = ctx.state(status, Some(agent_rc), elapsed, Some(score));
 
@@ -500,7 +576,7 @@ impl Ctx<'_> {
         s.push_str(&format!("backend={}\n", self.o.backend.name()));
         s.push_str(&format!("name={}\n", self.run_name));
         s.push_str(&format!("server={}\n", self.server.as_deref().unwrap_or("")));
-        s.push_str(&format!("setsid={}\n", if self.setsid { "yes" } else { "no" }));
+        s.push_str("setsid=yes\n");
         // The agent's pid, once the wrapper has published it.
         let pid = read_pid(&self.run_dir.join(".bench").join("agent.pid")).unwrap_or(0);
         s.push_str(&format!("pid={pid}\n"));
@@ -516,9 +592,7 @@ impl Ctx<'_> {
             s.push_str(&format!("score={sc:.1}\n"));
         }
         s.push_str(&format!("updated={}\n", now()));
-        let tmp = self.run_dir.join(".run_state.tmp");
-        fs::write(&tmp, s)?;
-        fs::rename(tmp, self.run_dir.join(".run_state"))
+        safe_write(&self.run_dir.join(".run_state"), s.as_bytes())
     }
 
 }
@@ -535,7 +609,7 @@ fn agent_command(o: &Opts, model: &str, run_dir: &Path, root: &Path, prompt_file
         // shell has to cd. Otherwise the agent edits whichever directory
         // launched bench, and this run directory never changes.
         Backend::Opencode => Ok(format!(
-            "cd {dir} && opencode run --model {model} --auto \"$(cat {prompt})\""
+            "cd {dir} && opencode --standalone run --model {model} --auto \"$(cat {prompt})\""
         )),
         // -l 0 turns off mini's $3 cost cap, which a local model trips or
         // never accounts for. --exit-immediately keeps a finished run from
@@ -563,11 +637,11 @@ fn agent_command(o: &Opts, model: &str, run_dir: &Path, root: &Path, prompt_file
 /// The command goes through `sh -c` *once*, so a `cmd` template with several
 /// statements stays one job: `setsid a; b &` would background only `b`, which
 /// is not the pid the supervisor needs to signal.
-fn wrapper(agent: &str, setsid: bool, pid_file: &Path, limits: &str) -> String {
+fn wrapper(agent: &str, pid_file: &Path, limits: &str) -> String {
     let pid = shq(&pid_file.to_string_lossy());
-    let launch = format!("{}sh -c {}", if setsid { "setsid " } else { "" }, shq(&format!("{limits}{agent}")));
+    let launch = format!("sh -c {}", shq(&format!("{limits}{agent}")));
     format!(
-        "set -u\n{launch} &\nagent=$!\nprintf '%s\\n' \"$agent\" > {pid}\n\
+        "set -u\n{launch} &\nagent=$!\nprintf '%s\\n' \"$$\" > {pid}\n\
          trap 'kill -s TERM -- \"-$agent\" 2>/dev/null || kill -s TERM \"$agent\" 2>/dev/null; wait \"$agent\" 2>/dev/null; exit 130' INT TERM HUP\n\
          wait \"$agent\"\nexit $?\n"
     )
@@ -741,6 +815,13 @@ struct Sampler {
     peak: f64,
     /// The id the server knows, for `/slots?model=`.
     model: String,
+    /// Server counter baselines, for attributing deltas to this run.
+    last_prompt: Option<u64>,
+    last_made: Option<u64>,
+    last_task: Option<i64>,
+    /// Deltas seen while this run's slot was busy (or a turn just ended).
+    prompt_total: u64,
+    made_total: u64,
 }
 
 impl Sampler {
@@ -753,7 +834,7 @@ impl Sampler {
         if !path.contains('?') && !model.is_empty() {
             path = format!("{path}?model={}", url_encode(model));
         }
-        Some(Sampler { host, port, path, prefill: 0.0, peak: 0.0, model: model.to_string() })
+        Some(Sampler { host, port, path, prefill: 0.0, peak: 0.0, model: model.to_string(), last_prompt: None, last_made: None, last_task: None, prompt_total: 0, made_total: 0 })
     }
 
     fn sample(&mut self) -> Option<Speed> {
@@ -772,6 +853,28 @@ impl Sampler {
         // ends. The slot says which phase this is, and the gap between two
         // reads of it is the live speed.
         let turn = observe_turn(&format!("http://{}:{}", self.host, self.port), &self.model);
+        let turn_task = turn.as_ref().map(|t| t.task);
+        let busy_now = turn.as_ref().map(|t| t.phase != "idle").unwrap_or(c.busy);
+        // The server counters are server-wide. A delta belongs to this run
+        // only while its own slot is busy, or on the sample where its turn
+        // ended (the slot's task id changed).
+        if let (Some(lp), Some(lm)) = (self.last_prompt, self.last_made) {
+            let ended = matches!((self.last_task, turn_task), (Some(a), Some(b)) if a != b);
+            if busy_now || ended {
+                self.prompt_total = self.prompt_total.saturating_add(c.prompt.saturating_sub(lp));
+                self.made_total = self.made_total.saturating_add(c.made.saturating_sub(lm));
+            }
+        }
+        self.last_prompt = Some(c.prompt);
+        self.last_made = Some(c.made);
+        self.last_task = turn_task;
+        // With slot information the deltas are attributed; without it the
+        // cumulative server counters are the only thing available.
+        let (prompt, made) = if turn.is_some() {
+            (self.prompt_total, self.made_total)
+        } else {
+            (c.prompt, c.made)
+        };
         let (phase, rate, decode, prefill, busy) = match &turn {
             Some(t) if t.phase == "decoding" => {
                 ("decoding", t.rate, if t.rate > 0.0 { t.rate } else { 0.0 }, self.prefill, true)
@@ -789,8 +892,8 @@ impl Sampler {
             self.peak = decode;
         }
         Some(Speed {
-            prompt: c.prompt,
-            made: c.made,
+            prompt,
+            made,
             decode,
             prefill,
             avg: if c.gen_s > 0.0 { c.made as f64 / c.gen_s } else { 0.0 },
@@ -808,6 +911,8 @@ impl Sampler {
 
 /// What one slot read says the server is doing right now.
 pub(crate) struct LiveTurn {
+    /// The server's id for the request this slot is serving.
+    pub task: i64,
     pub phase: &'static str,
     pub rate: f64,
     pub processed: u64,
@@ -846,7 +951,7 @@ pub(crate) fn observe_turn(server: &str, model: &str) -> Option<LiveTurn> {
         let dt = now.saturating_duration_since(at).as_secs_f64();
         (task == raw.0 && (0.2..15.0).contains(&dt)).then_some((dt, processed, decoded))
     });
-    Some(live_from(raw.1, raw.2, raw.3, raw.4, dt))
+    Some(live_from(raw.0, raw.1, raw.2, raw.3, raw.4, dt))
 }
 
 /// `(task, processing, prompt, processed, decoded)`.
@@ -869,7 +974,7 @@ fn parse_slot(body: &str) -> Option<(i64, bool, u64, u64, u64)> {
 /// `prev` is `(seconds since the last read, processed then, decoded then)` for
 /// the same task. A reply in progress has `n_decoded > 0`; until then the slot
 /// is still prefilling.
-fn live_from(processing: bool, prompt: u64, processed: u64, decoded: u64, prev: Option<(f64, u64, u64)>) -> LiveTurn {
+fn live_from(task: i64, processing: bool, prompt: u64, processed: u64, decoded: u64, prev: Option<(f64, u64, u64)>) -> LiveTurn {
     let phase = if !processing {
         "idle"
     } else if decoded > 0 {
@@ -882,7 +987,7 @@ fn live_from(processing: bool, prompt: u64, processed: u64, decoded: u64, prev: 
         ("prefilling", Some((dt, was, _))) if processed > was => (processed - was) as f64 / dt,
         _ => 0.0,
     };
-    LiveTurn { phase, rate, processed, prompt, decoded }
+    LiveTurn { task, phase, rate, processed, prompt, decoded }
 }
 
 fn http_origin(server: &str) -> Option<(String, u16)> {
@@ -1015,7 +1120,7 @@ fn url_encode(s: &str) -> String {
 /// and read-only for them.
 fn write_tps(dir: &Path, s: &Speed, elapsed: u64, server: &str) {
     let line = format!(
-        "src=metrics\nbusy={}\nphase={}\nprompt={}\ngen={}\ndec={:.2}\npre={:.2}\navg={:.2}\npeak={:.2}\nrate={:.2}\nturn_decoded={}\nturn_done={}\nturn_total={}\nelapsed={elapsed}\nserver={server}\n",
+        "src=metrics\nscope=server\nbusy={}\nphase={}\nprompt={}\ngen={}\ndec={:.2}\npre={:.2}\navg={:.2}\npeak={:.2}\nrate={:.2}\nturn_decoded={}\nturn_done={}\nturn_total={}\nelapsed={elapsed}\nserver={server}\n",
         u8::from(s.busy),
         s.phase,
         s.prompt,
@@ -1029,10 +1134,7 @@ fn write_tps(dir: &Path, s: &Speed, elapsed: u64, server: &str) {
         s.turn_done,
         s.turn_total
     );
-    let tmp = dir.join(".tps_state.tmp");
-    if fs::write(&tmp, line).is_ok() {
-        let _ = fs::rename(tmp, dir.join(".tps_state"));
-    }
+    let _ = safe_write(&dir.join(".tps_state"), line.as_bytes());
 }
 
 fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Option<String> {
@@ -1056,18 +1158,18 @@ fn http_body(raw: &str) -> String {
     let headers = &raw[..i];
     let body = &raw[i + 4..];
     if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        dechunk(body)
+        dechunk(body.as_bytes())
     } else {
         body.to_string()
     }
 }
 
-fn dechunk(mut body: &str) -> String {
-    let mut out = String::new();
-    loop {
-        let Some((size_line, rest)) = body.split_once("\r\n") else {
-            break;
-        };
+/// Chunked transfer decoding on bytes: a chunk boundary is not a UTF-8
+/// boundary, so this must never slice a `str`.
+fn dechunk(mut body: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(i) = body.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(&body[..i]);
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let Ok(size) = usize::from_str_radix(size_hex, 16) else {
             break;
@@ -1075,15 +1177,18 @@ fn dechunk(mut body: &str) -> String {
         if size == 0 {
             break;
         }
+        let rest = &body[i + 2..];
         if rest.len() < size {
-            out.push_str(rest);
+            out.extend_from_slice(rest);
             break;
         }
-        out.push_str(&rest[..size]);
+        out.extend_from_slice(&rest[..size]);
         body = &rest[size..];
-        body = body.strip_prefix("\r\n").unwrap_or(body);
+        if body.starts_with(b"\r\n") {
+            body = &body[2..];
+        }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The `speed` line of the run's report: what the server did over the whole
@@ -1151,9 +1256,853 @@ fn leak_check(log: &Path, root: &Path) -> String {
     }
 }
 
-fn which(name: &str) -> bool {
-    let Ok(path) = std::env::var("PATH") else { return false };
-    path.split(':').any(|d| fs::metadata(Path::new(d).join(name)).map(|m| m.is_file()).unwrap_or(false))
+fn which_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var("PATH").ok()?;
+    path.split(':')
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.is_file())
+}
+
+// ------------------------------------------------------------------ sandbox
+
+/// A TCP endpoint a model server or provider is reached at.
+fn origin_of(url: &str) -> Option<(String, u16, String)> {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), p.parse().ok()?, scheme.to_string())),
+        None => Some((authority.to_string(), if scheme == "https" { 443 } else { 80 }, scheme.to_string())),
+    }
+}
+
+/// The port the sandbox-side relay listens on. It only has to be free inside
+/// the sandbox's own network namespace.
+const PROXY_PORT: u16 = 45999;
+/// The plaintext filter behind the TLS terminator.
+const FILTER_PORT: u16 = 46000;
+
+/// TLS termination can be turned off for a client that does not trust the
+/// sandbox CA: the raw relay then only pins the server name.
+fn tls_termination() -> bool {
+    std::env::var("BENCH_RELAY_TLS").map(|v| v != "0").unwrap_or(true)
+}
+
+/// The model provider's base URL for this model, when one is known.
+fn provider_base(model: &str, server: Option<&str>) -> Option<String> {
+    if let Some(s) = server {
+        return Some(s.to_string());
+    }
+    let provider = model.split_once('/')?.0;
+    crate::project::provider_bases().remove(provider)
+}
+
+/// Host-side half of the model relay: a Unix socket that forwards to the real
+/// model endpoint. The sandbox has no route anywhere, and the only thing
+/// mounted into it is this socket.
+struct NetRelay {
+    children: Vec<Child>,
+    sock: PathBuf,
+    host: String,
+    scheme: String,
+    path: String,
+    /// The sandbox terminates TLS and talks plaintext HTTP to the filter.
+    tls: bool,
+}
+
+impl NetRelay {
+    fn start(run_dir: &Path, base: &str) -> Result<Option<NetRelay>, String> {
+        let Some((host, port, scheme)) = origin_of(base) else {
+            return Ok(None);
+        };
+        let sock = run_dir.join(".bench").join("model.sock");
+        let _ = fs::remove_file(&sock);
+        let exe = std::env::current_exe().map_err(|e| format!("cannot find the bench binary: {e}"))?;
+        let tls = scheme == "https" && tls_termination();
+        let mut children = Vec::new();
+        let mut connect = format!("tcp:{host}:{port}");
+        if tls {
+            // Upstream half: the filter speaks plaintext to a local terminator
+            // that re-originates TLS to the real provider.
+            let up = free_port()?;
+            children.push(
+                Command::new("socat")
+                    .args([
+                        format!("TCP-LISTEN:{up},fork,reuseaddr"),
+                        format!("OPENSSL-CONNECT:{host}:{port}"),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .map_err(|e| format!("cannot start the upstream TLS terminator: {e}"))?,
+            );
+            connect = format!("tcp:127.0.0.1:{up}");
+        }
+        children.push(
+            Command::new(&exe)
+                .args([
+                    "relay",
+                    "--listen",
+                    &format!("unix:{}", sock.display()),
+                    "--connect",
+                    &connect,
+                    "--model-api",
+                    "--allow-host",
+                    &host,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .map_err(|e| format!("cannot start the model relay: {e}"))?,
+        );
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !sock.exists() {
+            return Err("the model relay did not create its socket".into());
+        }
+        let path = base
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|i| rest[i..].trim_end_matches('/').to_string()))
+            .unwrap_or_default();
+        Ok(Some(NetRelay { children, sock, host, scheme, path, tls }))
+    }
+
+    /// What the sandboxed agent should call instead of the real endpoint.
+    fn client_base(&self) -> String {
+        format!("{}://{}:{}{}", self.scheme, self.host, PROXY_PORT, self.path)
+    }
+}
+
+impl Drop for NetRelay {
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            kill_group(child.id(), "TERM");
+            let _ = child.wait();
+        }
+    }
+}
+
+/// An ephemeral loopback port for the upstream terminator.
+fn free_port() -> Result<u16, String> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .map_err(|e| format!("cannot find a free port: {e}"))
+}
+
+/// A local CA and a leaf for `host`, written next to the relay socket, plus a
+/// CA bundle combining the system roots with the sandbox CA. The leaf key is
+/// readable by the agent (it lives in the run tree), which is acceptable: the
+/// CA is trusted only inside this sandbox.
+fn tls_material(dir: &Path, host: &str) -> Result<(), String> {
+    let run = |args: &[&str]| -> Result<(), String> {
+        let out = Command::new("openssl")
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("cannot run openssl: {e}"))?;
+        if out.success() {
+            Ok(())
+        } else {
+            Err(format!("openssl {} failed", args.first().copied().unwrap_or("")))
+        }
+    };
+    let ca_key = "sandbox-ca.key";
+    let ca_pem = "sandbox-ca.pem";
+    let leaf_key = "sandbox-leaf.key";
+    let leaf_csr = "sandbox-leaf.csr";
+    let leaf_pem = "sandbox-leaf.pem";
+    let ext = dir.join("sandbox-leaf.ext");
+    fs::write(&ext, format!("subjectAltName=DNS:{host}\n")).map_err(|e| e.to_string())?;
+    run(&["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca_pem, "-days", "2", "-subj", "/CN=bench-sandbox-ca"])?;
+    run(&["req", "-newkey", "rsa:2048", "-nodes", "-keyout", leaf_key, "-out", leaf_csr, "-subj", &format!("/CN={host}")])?;
+    run(&["x509", "-req", "-in", leaf_csr, "-CA", ca_pem, "-CAkey", ca_key, "-CAcreateserial", "-out", leaf_pem, "-days", "2", "-extfile", &ext.to_string_lossy()])?;
+    // The client bundle: the system roots plus the sandbox CA.
+    let mut bundle = fs::read("/etc/ssl/certs/ca-certificates.crt").unwrap_or_default();
+    bundle.extend_from_slice(fs::read(dir.join(ca_pem)).unwrap_or_default().as_slice());
+    fs::write(dir.join("sandbox-ca-bundle.pem"), bundle).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ------------------------------------------------------------- model relay
+//
+// The sandbox has no route off the machine, so the model is reached through a
+// Unix socket the runner mounts in. This relay is both halves of that socket,
+// and on the sandbox side it only admits model API requests: an agent cannot
+// use it as a general tunnel to the model host.
+
+enum Conn {
+    Tcp(TcpStream),
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl Read for Conn {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Tcp(s) => s.read(b),
+            Conn::Unix(s) => s.read(b),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Tcp(s) => s.write(b),
+            Conn::Unix(s) => s.write(b),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Tcp(s) => s.flush(),
+            Conn::Unix(s) => s.flush(),
+        }
+    }
+}
+
+impl Conn {
+    fn dup(&self) -> std::io::Result<Conn> {
+        match self {
+            Conn::Tcp(s) => Ok(Conn::Tcp(s.try_clone()?)),
+            Conn::Unix(s) => Ok(Conn::Unix(s.try_clone()?)),
+        }
+    }
+}
+
+fn connect_spec(spec: &str) -> std::io::Result<Conn> {
+    if let Some(addr) = spec.strip_prefix("tcp:") {
+        Ok(Conn::Tcp(TcpStream::connect(addr)?))
+    } else if let Some(path) = spec.strip_prefix("unix:") {
+        Ok(Conn::Unix(std::os::unix::net::UnixStream::connect(path)?))
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "connect must be tcp:HOST:PORT or unix:PATH"))
+    }
+}
+
+pub fn relay(listen: &str, connect: &str, allow_host: Option<&str>, model_api: bool) -> i32 {
+    let serve = |client: Conn| {
+        let connect = connect.to_string();
+        let host = allow_host.map(str::to_string);
+        std::thread::spawn(move || worker(client, &connect, host.as_deref(), model_api));
+    };
+    if let Some(addr) = listen.strip_prefix("tcp:") {
+        let Ok(l) = std::net::TcpListener::bind(addr) else {
+            eprintln!("relay: cannot bind {addr}");
+            return 2;
+        };
+        for c in l.incoming().flatten() {
+            serve(Conn::Tcp(c));
+        }
+    } else if let Some(path) = listen.strip_prefix("unix:") {
+        let _ = fs::remove_file(path);
+        let Ok(l) = std::os::unix::net::UnixListener::bind(path) else {
+            eprintln!("relay: cannot bind {path}");
+            return 2;
+        };
+        for c in l.incoming().flatten() {
+            serve(Conn::Unix(c));
+        }
+    } else {
+        eprintln!("relay: --listen must be tcp:ADDR or unix:PATH");
+        return 2;
+    }
+    0
+}
+
+fn worker(mut client: Conn, connect: &str, allow_host: Option<&str>, model_api: bool) {
+    let Ok(mut server) = connect_spec(connect) else { return };
+    // Read the request head (or the first TLS record) before deciding.
+    let mut head: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let need = if head.first() == Some(&0x16) && head.len() >= 5 {
+            let n = u16::from_be_bytes([head[3], head[4]]) as usize;
+            5 + n
+        } else {
+            usize::MAX
+        };
+        if head.len() >= need || head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 64 * 1024 {
+            break;
+        }
+        match client.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    if model_api && !allowed(&head, allow_host) {
+        deny(&mut client);
+        return;
+    }
+    let tls = head.first() == Some(&0x16);
+    let (Ok(mut cr), Ok(mut sr)) = (client.dup(), server.dup()) else { return };
+    // Responses are opaque and go the other way untouched.
+    let t = std::thread::spawn(move || {
+        let mut c = client;
+        let _ = std::io::copy(&mut sr, &mut c);
+    });
+    if tls || !model_api {
+        // A TLS payload cannot be inspected without terminating it; the host
+        // pin above is the strongest guarantee possible there.
+        if server.write_all(&head).is_ok() {
+            let _ = std::io::copy(&mut cr, &mut server);
+        }
+    } else {
+        // Plaintext: every request on a kept-alive connection is checked, and
+        // its body is framed by Content-Length rather than blind-copied.
+        let mut pending = head;
+        loop {
+            if !allowed(&pending, allow_host) {
+                deny(&mut cr);
+                break;
+            }
+            if server.write_all(&pending).is_err() {
+                break;
+            }
+            if header_has(&pending, "transfer-encoding:") {
+                // Chunked requests cannot be framed without parsing the
+                // chunks, so the connection ends after this one.
+                break;
+            }
+            if let Some(n) = content_length(&pending)
+                && !forward_body(&mut cr, &mut server, n)
+            {
+                break;
+            }
+            pending.clear();
+            if read_head(&mut cr, &mut pending).is_none() {
+                break;
+            }
+        }
+    }
+    let _ = t.join();
+}
+
+fn deny(c: &mut Conn) {
+    let _ = c.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+}
+
+/// Read one HTTP request head, or the first TLS record; `None` at EOF.
+fn read_head(r: &mut Conn, out: &mut Vec<u8>) -> Option<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let need = if out.first() == Some(&0x16) && out.len() >= 5 {
+            let n = u16::from_be_bytes([out[3], out[4]]) as usize;
+            5 + n
+        } else {
+            usize::MAX
+        };
+        if out.len() >= need || out.windows(4).any(|w| w == b"\r\n\r\n") || out.len() > 64 * 1024 {
+            return Some(());
+        }
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+fn header_text(head: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(head);
+    for line in text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().to_ascii_lowercase() == name
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+fn header_has(head: &[u8], name: &str) -> bool {
+    header_text(head, name.trim_end_matches(':')).is_some()
+}
+
+fn content_length(head: &[u8]) -> Option<u64> {
+    header_text(head, "content-length")?.parse().ok()
+}
+
+/// Copy exactly `n` body bytes; false on EOF or a write error.
+fn forward_body(r: &mut Conn, w: &mut Conn, n: u64) -> bool {
+    let mut left = n;
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        let want = left.min(buf.len() as u64) as usize;
+        match r.read(&mut buf[..want]) {
+            Ok(0) | Err(_) => return false,
+            Ok(k) => {
+                if w.write_all(&buf[..k]).is_err() {
+                    return false;
+                }
+                left -= k as u64;
+            }
+        }
+    }
+    true
+}
+
+/// Only model API traffic: a plaintext request must be a model endpoint and a
+/// TLS one must name the pinned host (its payload is opaque, so the host is the
+/// strongest guarantee possible without terminating TLS).
+fn allowed(head: &[u8], allow_host: Option<&str>) -> bool {
+    if head.first() == Some(&0x16) {
+        return matches!((tls_sni(head), allow_host), (Some(s), Some(h)) if s == h);
+    }
+    let text = String::from_utf8_lossy(head);
+    let line = text.lines().next().unwrap_or("");
+    let mut it = line.split_whitespace();
+    let (Some(m), Some(path)) = (it.next(), it.next()) else { return false };
+    let path = path.split('?').next().unwrap_or("");
+    match m {
+        "GET" | "HEAD" => matches!(path, "/models" | "/v1/models" | "/health" | "/props" | "/api/tags"),
+        "POST" => [
+            "/chat/completions",
+            "/completions",
+            "/embeddings",
+            "/responses",
+            "/messages",
+            "/rerank",
+            "/tokenize",
+        ]
+        .iter()
+        .any(|s| path.ends_with(s)),
+        _ => false,
+    }
+}
+
+/// The server name from a TLS ClientHello, if it is complete enough to parse.
+fn tls_sni(b: &[u8]) -> Option<String> {
+    if b.len() < 5 + 4 + 2 + 32 + 1 {
+        return None;
+    }
+    let mut i = 5 + 4 + 2 + 32;
+    let sid = *b.get(i)? as usize;
+    i += 1 + sid;
+    let cs = u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as usize;
+    i += 2 + cs;
+    let comp = *b.get(i)? as usize;
+    i += 1 + comp;
+    let ext_len = u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as usize;
+    i += 2;
+    let end = (i + ext_len).min(b.len());
+    while i + 4 <= end {
+        let ty = u16::from_be_bytes([b[i], b[i + 1]]);
+        let len = u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize;
+        i += 4;
+        if ty == 0 && i + 5 <= b.len() {
+            let name_type = b[i + 2];
+            let n = u16::from_be_bytes([b[i + 3], b[i + 4]]) as usize;
+            let start = i + 5;
+            if name_type == 0 && start + n <= b.len() {
+                return String::from_utf8(b[start..start + n].to_vec()).ok();
+            }
+        }
+        i += len;
+    }
+    None
+}
+
+/// The agent's private HOME and opencode config, inside the run directory.
+/// `.bench` is already excluded from staging and integrity, so this is runtime
+/// state that can never look like agent work.
+fn sandbox_setup(run_dir: &Path, model: &str, relay: Option<&NetRelay>) -> Result<PathBuf, String> {
+    if which_path("bwrap").is_none() {
+        return Err("bwrap (bubblewrap) is not installed".into());
+    }
+    let home = run_dir.join(".bench").join("agent-home");
+    for d in [
+        ".config/opencode",
+        ".local/share/opencode",
+        ".cache/opencode",
+        ".local/state/opencode",
+    ] {
+        fs::create_dir_all(home.join(d)).map_err(|e| format!("cannot create the agent home: {e}"))?;
+    }
+    let cfg = isolated_config(model, relay);
+    // The sandbox-side TLS terminator needs a leaf the agent's client trusts.
+    if let Some(r) = relay
+        && r.tls
+    {
+        tls_material(&run_dir.join(".bench"), &r.host)?;
+    }
+    let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(home.join(".config/opencode/opencode.json"), text + "\n")
+        .map_err(|e| format!("cannot write the isolated opencode config: {e}"))?;
+    for cand in [
+        ".config/opencode/auth.json",
+        ".local/share/opencode/auth.json",
+    ] {
+        let from = Path::new(&std::env::var("HOME").unwrap_or_default()).join(cand);
+        let Ok(text) = fs::read_to_string(&from) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let provider = model.split('/').next().unwrap_or(model);
+        if let Some(entry) = v.get(provider) {
+            let one = serde_json::json!({ provider: entry });
+            let _ = fs::write(
+                home.join(".config/opencode/auth.json"),
+                serde_json::to_string(&one).unwrap_or_default(),
+            );
+        }
+        break;
+    }
+    Ok(home)
+}
+
+/// The user's opencode config, parsed leniently (the first file that exists).
+fn user_config() -> Option<serde_json::Value> {
+    let home = std::env::var("HOME").ok()?;
+    for cand in [
+        ".config/opencode/opencode.json",
+        ".config/opencode/opencode.jsonc",
+        ".config/opencode/config.json",
+    ] {
+        let Ok(text) = fs::read_to_string(Path::new(&home).join(cand)) else { continue };
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&crate::project::strip_jsonc(&text)) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// A minimal config: only the provider this run drives. No plugins, no MCP
+/// servers, no skills, no commands and no global instructions.
+fn isolated_config(model: &str, relay: Option<&NetRelay>) -> serde_json::Value {
+    let provider = model.split('/').next().unwrap_or(model);
+    let mut doc = serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "permission": {"edit": "allow", "bash": "allow"},
+    });
+    if let Some(user) = user_config()
+        && let Some(entry) = user["providers"]
+            .as_object()
+            .or_else(|| user["provider"].as_object())
+            .and_then(|p| p.get(provider))
+    {
+        doc["providers"] = serde_json::json!({ provider: entry });
+    }
+    if let Some(r) = relay {
+        // Point the provider at the relay: inside the sandbox there is no route
+        // to the real endpoint, and the relay is the only way out. Both spellings
+        // of the provider block are covered because configs use either.
+        if !doc["providers"][provider].is_object() {
+            doc["providers"][provider] = serde_json::json!({"options": {}});
+        }
+        let base = serde_json::json!(r.client_base());
+        doc["providers"][provider]["options"]["baseURL"] = base.clone();
+        doc["providers"][provider]["settings"]["baseURL"] = base;
+    }
+    doc
+}
+
+/// Environment variables a provider entry references as `{env:NAME}`; those
+/// are the only ones passed into the sandbox besides the toolchain ones.
+fn env_refs(cfg: &serde_json::Value) -> Vec<String> {
+    let text = cfg.to_string();
+    let mut out = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("{env:") {
+        let tail = &rest[i + 5..];
+        let Some(end) = tail.find('}') else { break };
+        let name = &tail[..end];
+        if !name.is_empty() && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+        rest = &tail[end..];
+    }
+    // Providers also list their key variables in an `env` array.
+    for p in cfg["providers"]
+        .as_object()
+        .or_else(|| cfg["provider"].as_object())
+        .into_iter()
+        .flatten()
+        .map(|(_, v)| v)
+    {
+        for name in p["env"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            if !out.iter().any(|n| n == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// `agent` wrapped in bubblewrap: a private /home, a read-only system and
+/// toolchain, and the run directory as the only writable tree. The agent (and
+/// every process it starts) cannot see the real home, the project checkout,
+/// the reference solutions or another run's files.
+fn sandbox_command(agent: &str, run_dir: &Path, home: &Path, relay: Option<&NetRelay>, model: &str) -> String {
+    let real_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    // A private network namespace: loopback only, and the model is reached
+    // through the relay socket that is bind-mounted from the runner.
+    let mut agent = agent.to_string();
+    if let Some(r) = relay {
+        // The relay binary lives inside the run dir: binding it at its real path
+        // would recreate the project's directory chain in the sandbox home.
+        let relay_exe = run_dir.join(".bench").join("bench");
+        if let Ok(me) = std::env::current_exe() {
+            let _ = fs::copy(&me, &relay_exe);
+        }
+        let filter = format!(
+            "{exe} relay --listen tcp:127.0.0.1:{FILTER_PORT} --connect unix:{sock} --model-api --allow-host {host}",
+            exe = shq(&relay_exe.to_string_lossy()),
+            sock = shq(&r.sock.to_string_lossy()),
+            host = shq(&r.host),
+        );
+        if r.tls {
+            let dir = run_dir.join(".bench");
+            agent = format!(
+                "socat OPENSSL-LISTEN:{PROXY_PORT},reuseaddr,fork,cert={leaf},key={key},verify=0 TCP:127.0.0.1:{FILTER_PORT} & tls=$!; \
+                 {filter} & relay=$!; trap 'kill $tls $relay 2>/dev/null' EXIT; {agent}",
+                leaf = shq(&dir.join("sandbox-leaf.pem").to_string_lossy()),
+                key = shq(&dir.join("sandbox-leaf.key").to_string_lossy()),
+            );
+        } else {
+            agent = format!(
+                "{exe} relay --listen tcp:127.0.0.1:{PROXY_PORT} --connect unix:{sock} --model-api --allow-host {host} & relay=$!; \
+                 trap 'kill $relay 2>/dev/null' EXIT; {agent}",
+                exe = shq(&relay_exe.to_string_lossy()),
+                sock = shq(&r.sock.to_string_lossy()),
+                host = shq(&r.host),
+            );
+        }
+    }
+    // Inside the private namespace the provider's host name has to resolve to
+    // loopback, or a TLS client would never find its relay.
+    let hosts_text = {
+        let mut t = String::from("127.0.0.1 localhost\n::1 localhost\n");
+        if let Some(r) = relay {
+            t.push_str(&format!("127.0.0.1 {}\n", r.host));
+        }
+        t
+    };
+    let mut a: Vec<String> = vec![
+        "bwrap".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--clearenv".into(),
+        "--unshare-net".into(),
+        "--unshare-pid".into(),
+        "--unshare-uts".into(),
+        "--unshare-ipc".into(),
+    ];
+    // /usr is the toolchain and the binaries. /etc is rebuilt minimal, so the
+    // host's users, OS identity and config are not readable from the sandbox.
+    if Path::new("/usr").exists() {
+        a.extend(["--ro-bind".into(), "/usr".into(), "/usr".into()]);
+    }
+    let etc = run_dir.join(".bench").join("etc");
+    let _ = fs::create_dir_all(&etc);
+    let _ = fs::write(etc.join("passwd"), "breadway:x:1000:1000::/home/breadway:/bin/sh\nroot:x:0:0::/root:/bin/sh\n");
+    let _ = fs::write(etc.join("group"), "breadway:x:1000:\nnogroup:x:65534:\nroot:x:0:\n");
+    let _ = fs::write(etc.join("hosts"), hosts_text);
+    let _ = fs::write(etc.join("nsswitch.conf"), "passwd: files\ngroup: files\nhosts: files\n");
+    let _ = fs::write(etc.join("resolv.conf"), "");
+    // Mount points for the host files bound in below: a read-only /etc cannot
+    // have them created at mount time.
+    let _ = fs::create_dir_all(etc.join("ssl"));
+    let _ = fs::write(etc.join("ld.so.cache"), "");
+    let _ = fs::write(etc.join("localtime"), "");
+    a.extend(["--ro-bind".into(), etc.to_string_lossy().into_owned(), "/etc".into()]);
+    for p in ["/etc/ssl", "/etc/ld.so.cache", "/etc/localtime"] {
+        let path = Path::new(p);
+        if path.exists()
+            && let Some(name) = path.file_name()
+        {
+            a.extend([
+                "--ro-bind".into(),
+                p.into(),
+                format!("/etc/{}", name.to_string_lossy()),
+            ]);
+        }
+    }
+    for p in ["/bin", "/lib", "/lib64", "/lib32", "/sbin"] {
+        let path = Path::new(p);
+        if let Ok(target) = fs::read_link(path) {
+            a.extend(["--symlink".into(), target.to_string_lossy().into_owned(), p.into()]);
+        } else if path.exists() {
+            a.extend(["--ro-bind".into(), p.into(), p.into()]);
+        }
+    }
+    a.extend(["--dev".into(), "/dev".into(), "--proc".into(), "/proc".into()]);
+    // Host-wide /proc files are not namespaced; mask them with an empty file.
+    let empty = run_dir.join(".bench").join("empty");
+    let _ = fs::write(&empty, "");
+    for f in ["cpuinfo", "meminfo", "partitions", "modules", "loadavg", "uptime", "version", "kallsyms"] {
+        if Path::new(&format!("/proc/{f}")).exists() {
+            a.extend([
+                "--ro-bind".into(),
+                empty.to_string_lossy().into_owned(),
+                format!("/proc/{f}"),
+            ]);
+        }
+    }
+    a.extend(["--tmpfs".into(), "/tmp".into()]);
+    // Hide the real home, then expose only what the build and the harness need.
+    a.extend(["--tmpfs".into(), "/home".into(), "--dir".into(), real_home.clone()]);
+    for sub in [".cargo", ".rustup", ".opencode"] {
+        let src = Path::new(&real_home).join(sub);
+        if src.exists() {
+            let dst = src.to_string_lossy().into_owned();
+            a.extend(["--ro-bind".into(), dst.clone(), dst]);
+        }
+    }
+    // The private home is a scratch tmpfs: nothing may be written there either.
+    a.extend(["--remount-ro".into(), "/home".into()]);
+    let rd = run_dir.to_string_lossy().into_owned();
+    a.extend(["--bind".into(), rd.clone(), rd.clone()]);
+    let path = format!("{real_home}/.cargo/bin:{real_home}/.opencode/bin:/usr/local/bin:/usr/bin:/bin");
+    let env = [
+        ("HOME", home.to_string_lossy().into_owned()),
+        ("RUSTUP_HOME", format!("{real_home}/.rustup")),
+        ("CARGO_HOME", format!("{real_home}/.cargo")),
+        ("PATH", path),
+        ("TERM", "xterm".into()),
+        ("TMPDIR", "/tmp".into()),
+        ("CARGO_NET_OFFLINE", "true".into()),
+    ];
+    for (k, v) in env {
+        a.extend(["--setenv".into(), k.into(), v]);
+    }
+    if let Some(r) = relay
+        && r.tls
+    {
+        // The client has to trust the sandbox CA for the terminated connection.
+        let bundle = run_dir
+            .join(".bench")
+            .join("sandbox-ca-bundle.pem")
+            .to_string_lossy()
+            .into_owned();
+        a.extend(["--setenv".into(), "SSL_CERT_FILE".into(), bundle.clone()]);
+        a.extend(["--setenv".into(), "NODE_EXTRA_CA_CERTS".into(), bundle.clone()]);
+        let system = "/etc/ssl/certs/ca-certificates.crt";
+        if Path::new(system).exists() {
+            a.extend(["--ro-bind".into(), bundle, system.into()]);
+        }
+    }
+    for name in env_refs(&isolated_config(model, relay)) {
+        if let Ok(v) = std::env::var(&name) {
+            a.extend(["--setenv".into(), name, v]);
+        }
+    }
+    a.extend(["--chdir".into(), rd, "--".into(), "/bin/sh".into(), "-c".into(), agent.into()]);
+    // bwrap itself must not carry the runner's environment: /proc/1/environ
+    // would otherwise expose it. The child gets only the --setenv values.
+    let cmd = a.iter().map(|s| shq(s)).collect::<Vec<_>>().join(" ");
+    format!("env -i PATH=/usr/bin:/bin {cmd}")
+}
+
+/// CPU time (user + system, in clock ticks) for `root` and all its descendants,
+/// so a quiet agent running a long tool is not mistaken for a stalled one.
+fn tree_cpu(root: u32) -> u64 {
+    let Ok(rd) = fs::read_dir("/proc") else { return 0 };
+    let mut procs: Vec<(u32, u32, u64)> = Vec::new();
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let Ok(s) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some(close) = s.rfind(')') else { continue };
+        let rest: Vec<&str> = s[close + 1..].split_whitespace().collect();
+        let ppid = rest.get(1).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let utime = rest.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let stime = rest.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        procs.push((pid, ppid, utime + stime));
+    }
+    let mut total = 0u64;
+    let mut frontier = vec![root];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(p) = frontier.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        if let Some((_, _, cpu)) = procs.iter().find(|(pid, _, _)| *pid == p) {
+            total += cpu;
+        }
+        for (pid, ppid, _) in &procs {
+            if *ppid == p {
+                frontier.push(*pid);
+            }
+        }
+    }
+    total
+}
+
+/// A short identity for the thing that produced a run: a model update, an
+/// agent upgrade, a different backend or different run settings must not be
+/// averaged together.
+fn fingerprint(
+    model: &str,
+    backend: &str,
+    agent: &str,
+    server: &str,
+    md: &str,
+    sandbox: bool,
+    timeout: u64,
+    stall: u64,
+    agent_cmd: Option<&str>,
+) -> String {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let key = format!(
+        "{model}|{backend}|{agent}|{server}|{md}|{sandbox}|{timeout}|{stall}|{}",
+        agent_cmd.unwrap_or("")
+    );
+    for b in key.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn agent_version() -> String {
+    Command::new("opencode")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// A host-side write into a directory the agent can write too: the content
+/// goes to a fresh temporary file (create_new never follows a planted symlink)
+/// and is renamed over the target, which replaces a symlink instead of
+/// following it.
+pub(crate) fn safe_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for n in 0..100 {
+        let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(mut f) => {
+                f.write_all(bytes)?;
+                drop(f);
+                return std::fs::rename(&tmp, path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("could not create a safe temporary file"))
 }
 
 /// `'` quoting, so a path or model with spaces or quotes survives `sh -c`.
@@ -1227,13 +2176,13 @@ mod tests {
 
     #[test]
     fn a_slot_with_decoded_tokens_is_a_decode_and_a_zero_is_a_prefill() {
-        let decoding = live_from(true, 32000, 2000, 400, Some((2.0, 2000, 200)));
+        let decoding = live_from(7, true, 32000, 2000, 400, Some((2.0, 2000, 200)));
         assert_eq!(decoding.phase, "decoding");
         assert!((decoding.rate - 100.0).abs() < 0.01, "{}", decoding.rate);
-        let prefilling = live_from(true, 4000, 2000, 0, Some((1.0, 1000, 0)));
+        let prefilling = live_from(8, true, 4000, 2000, 0, Some((1.0, 1000, 0)));
         assert_eq!(prefilling.phase, "prefilling");
         assert!((prefilling.rate - 1000.0).abs() < 0.01, "{}", prefilling.rate);
-        let idle = live_from(false, 4000, 4000, 80, None);
+        let idle = live_from(8, false, 4000, 4000, 80, None);
         assert_eq!(idle.phase, "idle");
         assert_eq!(idle.rate, 0.0);
     }

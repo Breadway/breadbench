@@ -1,0 +1,12 @@
+[package]
+name = "t22_training_loop"
+version = "0.1.0"
+edition = "2024"
+
+[dev-dependencies]
+bench_util = { path = "../../bench_util" }
+
+[[test]]
+name = "visible"
+path = "tests/visible.rs"
+harness = false

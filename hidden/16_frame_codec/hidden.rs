@@ -8,6 +8,19 @@ fn frame(kind: u8, flags: u8, payload: &[u8]) -> Frame {
     }
 }
 
+/// The wire bytes built independently of the submission's encoder, straight
+/// from the spec: a paired encoder/decoder bug cannot cancel out.
+fn wire(kind: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"BRD1");
+    out.push(kind);
+    out.push(flags);
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
 fn next(state: &mut u64) -> usize {
     *state = state
         .wrapping_mul(6364136223846793005)
@@ -16,8 +29,8 @@ fn next(state: &mut u64) -> usize {
 }
 
 fn main() {
-    bench_util::budget(577);
-    section("every split of a three frame stream reassembles", 61,
+    bench_util::budget(580);
+    section("every split of a three frame stream reassembles", 64,
         30,
         || {
             let enc = Encoder::new(64);
@@ -28,7 +41,14 @@ fn main() {
             ];
             let mut stream = Vec::new();
             for f in &frames {
-                stream.extend(enc.encode(f).unwrap());
+                stream.extend(wire(f.header.kind, f.header.flags, &f.payload));
+            }
+            // The encoder is checked against those independent bytes too.
+            for f in &frames {
+                check_eq!(
+                    enc.encode(f).unwrap(),
+                    wire(f.header.kind, f.header.flags, &f.payload)
+                );
             }
             for cut in 0..=stream.len() {
                 let mut d = Decoder::new(64);
@@ -57,7 +77,7 @@ fn main() {
                 let flags = next(&mut st) as u8;
                 let payload: Vec<u8> = (0..len).map(|i| (next(&mut st) ^ i) as u8).collect();
                 let f = frame(kind, flags, &payload);
-                stream.extend(Encoder::new(64).encode(&f).unwrap());
+                stream.extend(wire(kind, flags, &payload));
                 frames.push(f);
             }
             let mut d = Decoder::new(64);
@@ -179,18 +199,21 @@ fn main() {
             );
         },
     );
-    section("a large frame fed one byte at a time stays linear", 3, 25, || {
-        let enc = Encoder::new(1 << 20);
-        let big = frame(5, 0, &vec![0xA5u8; 512 * 1024]);
-        let bytes = enc.encode(&big).unwrap();
-        let mut d = Decoder::new(1 << 20);
-        let mut got = Vec::new();
-        for b in &bytes {
-            got.extend(d.feed(std::slice::from_ref(b)).unwrap());
-        }
-        check_eq!(got, vec![big]);
-        check_eq!(d.buffered(), 0);
-        check_eq!(d.finish(), Ok(()));
-    });
+    section("a large frame fed one byte at a time stays linear", 3,
+        25,
+        || {
+            let enc = Encoder::new(1 << 20);
+            let big = frame(5, 0, &vec![0xA5u8; 512 * 1024]);
+            let bytes = enc.encode(&big).unwrap();
+            let mut d = Decoder::new(1 << 20);
+            let mut got = Vec::new();
+            for b in &bytes {
+                got.extend(d.feed(std::slice::from_ref(b)).unwrap());
+            }
+            check_eq!(got, vec![big]);
+            check_eq!(d.buffered(), 0);
+            check_eq!(d.finish(), Ok(()));
+        },
+    );
     bench_util::finish();
 }

@@ -1,10 +1,10 @@
 use bench_util::{check, check_eq, section};
 use t15_cuda_link_audit::*;
 fn main() {
-    bench_util::budget(10);
+    bench_util::budget(13);
     section(
         "ordered build directives and runtime CUDA dependency audit",
-        10,
+        13,
         10,
         || {
             let plan = plan_link("/opt/libtorch/lib", true);
@@ -66,6 +66,42 @@ fn main() {
                 "libtorch_cpu.so".to_string(),
             ];
             check!(audit_link(true, &plan, &missing_cudnn).is_err());
+            // A lookalike is not a versioned library.
+            let lookalike = [
+                "libtorch_cuda.soevil".to_string(),
+                "libc10_cuda.so".to_string(),
+                "libcudart.so".to_string(),
+                "libcudnn.so".to_string(),
+            ];
+            check_eq!(
+                audit_link(true, &plan, &lookalike),
+                Err(AuditError::MissingDynamicLibrary("libtorch_cuda".into()))
+            );
+            // A second link after a restored --as-needed is still wrong.
+            let toggled = [
+                plan[0].clone(),
+                plan[1].clone(),
+                plan[2].clone(),
+                plan[3].clone(),
+                plan[2].clone(),
+                plan[3].clone(),
+            ];
+            check_eq!(
+                audit_link(true, &toggled, &deps),
+                Err(AuditError::WrongCudaLinkOrder)
+            );
+            // The plan must end with --as-needed restored.
+            let unrestored = [
+                plan[0].clone(),
+                plan[1].clone(),
+                plan[2].clone(),
+                plan[3].clone(),
+                plan[1].clone(),
+            ];
+            check_eq!(
+                audit_link(true, &unrestored, &deps),
+                Err(AuditError::WrongCudaLinkOrder)
+            );
         },
     );
     bench_util::finish();

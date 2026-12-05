@@ -12,8 +12,8 @@ no-op.
 
 The first `poll_connect` is immediately ready and returns attempt 0 exactly once. A successful
 `connected(generation, api_version)` requires a pending attempt and a generation strictly newer
-than every previously accepted generation. It returns one `Subscribe` frame per active
-subscription, in registration order. Stale and unsolicited connection callbacks are errors and
+than every previously accepted generation; the first accepted generation has no lower bound, so
+0 is valid. It returns one `Subscribe` frame per active subscription, in registration order. Stale and unsolicited connection callbacks are errors and
 must leave the session unchanged. A missing health/API response still establishes the session,
 but disables commands.
 

@@ -14,6 +14,10 @@ struct Inner<T> {
     buf: VecDeque<T>,
     cap: usize,
     shutdown: bool,
+    /// Parked producers and consumers, so blocking is observable instead of
+    /// inferred from a sleep.
+    writers: usize,
+    readers: usize,
 }
 
 pub struct BlockingQueue<T> {
@@ -30,6 +34,8 @@ impl<T> BlockingQueue<T> {
                 buf: VecDeque::with_capacity(cap),
                 cap,
                 shutdown: false,
+                writers: 0,
+                readers: 0,
             }),
             not_empty: Condvar::new(),
             not_full: Condvar::new(),
@@ -57,7 +63,9 @@ impl<T> BlockingQueue<T> {
     pub fn push(&self, value: T) {
         let mut g = self.lock();
         while g.buf.len() >= g.cap && !g.shutdown {
+            g.writers += 1;
             g = self.not_full.wait(g).unwrap_or_else(|e| e.into_inner());
+            g.writers -= 1;
         }
         if g.shutdown {
             return; // the value is dropped
@@ -78,8 +86,16 @@ impl<T> BlockingQueue<T> {
             if g.shutdown {
                 return None;
             }
+            g.readers += 1;
             g = self.not_empty.wait(g).unwrap_or_else(|e| e.into_inner());
+            g.readers -= 1;
         }
+    }
+
+    /// `(parked producers, parked consumers)` right now.
+    pub fn waiting(&self) -> (usize, usize) {
+        let g = self.lock();
+        (g.writers, g.readers)
     }
 
     pub fn shutdown(&self) {

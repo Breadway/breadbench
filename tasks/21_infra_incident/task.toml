@@ -1,0 +1,6 @@
+title = "Infra incident: diagnose a 502 from captured evidence"
+crate = "t21_infra_incident"
+budget = 6
+hidden_budget = 23
+allow_unsafe = false
+forbid = ['\bunsafe\b']
