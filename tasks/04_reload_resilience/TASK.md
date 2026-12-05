@@ -1,9 +1,8 @@
 # Atomic-replace-safe theme reload (bug fix)
 
-The shipped watcher compiles and handles ordinary writes, but loses reloads when a theme writer
-uses atomic replacement (`write temp; rename temp over theme.css`) or when the watched directory
-itself is replaced. Fix `notify` so a `Rename` for the target and `ParentRescan` for its parent
-both schedule the target for reload. Ignore access events and unrelated paths.
+The shipped watcher compiles and handles ordinary writes, but loses reloads when the theme file
+or the watched directory is replaced. Make it keep reloading across those replacements. Ignore
+access events and unrelated paths.
 
 Each relevant event resets the debounce deadline to `event time + debounce_ms`; events arriving
 within the window coalesce into one reload. `take_due` fires at the deadline, clears pending
