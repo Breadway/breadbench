@@ -306,3 +306,9 @@ would depend on the seed and the three-seed verification would fail.
 - Optional but recommended: `bubblewrap` and `socat`/`openssl` for the agent sandbox and TLS
   termination (without `bwrap`, `bench run` refuses to start unless `--no-sandbox` is given).
 - Clippy for the LINT column, and a nightly toolchain with Miri for `--miri`.
+
+## License
+
+The project is licensed under the MIT License; see [LICENSE](LICENSE).
+
+Third-party components and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md).

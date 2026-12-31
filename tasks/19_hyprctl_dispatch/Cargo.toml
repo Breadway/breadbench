@@ -1,5 +1,6 @@
 [package]
 name = "t19_hyprctl_dispatch"
+license = "MIT"
 version = "0.1.0"
 edition = "2024"
 
