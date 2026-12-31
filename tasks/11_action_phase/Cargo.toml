@@ -1,5 +1,6 @@
 [package]
 name = "t11_action_phase"
+license = "MIT"
 version = "0.1.0"
 edition = "2024"
 [dependencies]

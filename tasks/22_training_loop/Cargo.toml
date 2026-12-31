@@ -1,5 +1,6 @@
 [package]
 name = "t22_training_loop"
+license = "MIT"
 version = "0.1.0"
 edition = "2024"
 
